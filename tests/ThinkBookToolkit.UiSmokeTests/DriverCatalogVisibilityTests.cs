@@ -57,6 +57,34 @@ internal static class DriverCatalogVisibilityTests
                 new Uri("https://download.lenovo.com/consumer/mobiles/example.xml"),
                 "Drivers", state ?? snapshot, "zh-CN", includeFiltered: true)!;
         var mismatch = Parse(xml);
+        var r2Descriptor = xml.Replace("example", "r2cn61ww")
+            .Replace(" /silent", " -s")
+            .Replace("<Install type=", "<Install rc=\"0,3010,1073807364\" rccancel=\"259,-1,-10\" type=")
+            .Replace(new string('B', 64), "7C4C3D62F4A2D6FE3F667511AEA5497A08B0764F60A5338A57F6C992E8108D16");
+        var r2 = Parse(r2Descriptor);
+        Check(LenovoDriverCatalogService.CheckBiosPower(r2, (true,true,6))!.Format(true).Contains("6%") &&
+            LenovoDriverCatalogService.CheckBiosPower(r2, (true,true,30)) is not null &&
+            LenovoDriverCatalogService.CheckBiosPower(r2, (true,true,31)) is null &&
+            LenovoDriverCatalogService.CheckBiosPower(r2, (false,true,90)) is not null &&
+            LenovoDriverCatalogService.CheckBiosPower(r2, (true,false,null)) is not null &&
+            LenovoDriverCatalogService.CheckBiosPower(r2, (null,null,null)) is null &&
+            LenovoDriverCatalogService.CheckBiosPower(mismatch, (false,true,5)) is null,
+            "R2CN61WW needs AC power and more than 30% charge; this policy must not be imposed on other packages.");
+        var wizard = LenovoDriverCatalogService.CreateInstallerStartInfo(r2.InstallPlan!, @"C:\package cache\r2cn61ww.exe");
+        Check(wizard.Arguments == "" && !wizard.CreateNoWindow && wizard.WorkingDirectory == @"C:\package cache" &&
+            r2.IsFirmware && LenovoDriverCatalogService.ClassifyInstallerExit(r2, 259) is { DeclaredStop: true } &&
+            LenovoDriverCatalogService.ClassifyInstallerExit(r2, -10) is { DeclaredStop: true } &&
+            LenovoDriverCatalogService.ClassifyInstallerExit(r2, 3010) is null &&
+            LenovoDriverCatalogService.ClassifyInstallerExit(r2, 1702)!.Format(true).Contains("外接电源"),
+            "R2CN61WW must launch the visible vendor wizard and preserve the documented exit-code meanings.");
+        var ordinary = Parse(r2Descriptor.Replace("-s</Cmdline>", "-s /extra</Cmdline>")).InstallPlan!;
+        Check(!ordinary.UseBiosWizard && LenovoDriverCatalogService.CreateInstallerStartInfo(ordinary, @"C:\cache\r2cn61ww.exe").Arguments == "-s /extra",
+            "Unknown BIOS command lines must keep all catalog arguments.");
+        var fake = new System.Diagnostics.ProcessStartInfo(System.IO.Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c exit 259")
+            { UseShellExecute = false, CreateNoWindow = true };
+        var code = Task.Run(() => LenovoDriverCatalogService.RunInstallerAsync(fake, true, CancellationToken.None)).GetAwaiter().GetResult();
+        Check(code == 259 && LenovoDriverCatalogService.ClassifyInstallerExit(r2, code) is not null,
+            "A terminated installer returning 259 must not be reported as staged or restarted.");
         Check(mismatch is { IsApplicable: false, IsUpdateRequired: false, CanInstall: true } &&
             mismatch.ApplicabilityWarning.Contains("26200") && mismatch.ApplicabilityWarning.Contains("26300") &&
             mismatch.ApplicabilityWarning.Contains("谨慎安装"), "Windows mismatch should remain visible with a precise warning and manual installation.");

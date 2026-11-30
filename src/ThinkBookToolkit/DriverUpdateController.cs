@@ -11,7 +11,11 @@ internal sealed record DriverUpdateInstallPlan(
     string FileName,
     string Sha256,
     string Arguments,
-    IReadOnlyList<int> SuccessExitCodes);
+    IReadOnlyList<int> SuccessExitCodes)
+{
+    public IReadOnlyList<int> CancelExitCodes { get; init; } = [];
+    public bool UseBiosWizard { get; init; }
+}
 
 internal sealed record DriverUpdateItem(
     string PackageId,
@@ -32,6 +36,9 @@ internal sealed record DriverUpdateItem(
     bool FromFallbackCatalog = false)
 {
     public bool IsRecommendedUpdate => !FromFallbackCatalog && IsApplicable && IsInstalledStateKnown && CanInstall && IsUpdateRequired;
+    public bool IsFirmware => InstallPlan?.UseBiosWizard == true ||
+        Category.Contains("BIOS", StringComparison.OrdinalIgnoreCase) || Category.Contains("firmware", StringComparison.OrdinalIgnoreCase) ||
+        Name.Contains("BIOS", StringComparison.OrdinalIgnoreCase) || Name.Contains("firmware", StringComparison.OrdinalIgnoreCase);
 }
 
 internal sealed record DriverUpdateScanResult(
@@ -42,7 +49,27 @@ internal sealed record DriverUpdateScanResult(
 internal sealed record DriverUpdateInstallResult(
     string Status,
     bool RebootNeeded,
-    IReadOnlyList<string> FailedPackageIds);
+    IReadOnlyList<string> FailedPackageIds)
+{
+    public IReadOnlyList<DriverInstallIssue> Issues { get; init; } = [];
+}
+
+internal sealed record DriverInstallIssue(string PackageId, int? ExitCode, bool DeclaredStop, bool BiosWizard, string? Detail = null, string? ChineseDetail = null)
+{
+    public string Format(bool chinese)
+    {
+        if (ExitCode is null) return $"{PackageId} · {(chinese ? ChineseDetail ?? Detail : Detail)}";
+        var reason = (BiosWizard, ExitCode) switch
+        {
+            (true, 1701 or 1704) => chinese ? "已取消或退出联想向导" : "Lenovo wizard cancelled or closed",
+            (true, 1702) => chinese ? "联想向导未检测到外接电源" : "Lenovo wizard did not detect AC power",
+            (true, 1703) => chinese ? "联想向导未能加载刷写驱动" : "Lenovo wizard could not load the flash driver",
+            _ when DeclaredStop => chinese ? "安装器已中止，请查看安装器提示" : "Installer stopped; see the installer's message",
+            _ => chinese ? "安装器未完成" : "Installer did not complete"
+        };
+        return $"{PackageId} · {reason} ({ExitCode})";
+    }
+}
 
 internal static class DriverUpdateController
 {

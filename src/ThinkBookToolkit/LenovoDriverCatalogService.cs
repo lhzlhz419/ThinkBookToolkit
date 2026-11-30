@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -146,29 +145,44 @@ internal static class LenovoDriverCatalogService
                 "At least one update must be selected.",
                 nameof(updates));
 
-        var failed = new List<string>();
+        var issues = new List<DriverInstallIssue>();
         var rebootNeeded = false;
-        foreach (var update in updates)
+        // Interactive firmware utilities may reboot the machine themselves.
+        foreach (var update in updates.OrderBy(item => item.InstallPlan?.UseBiosWizard == true))
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                await DownloadAndInstallAsync(update, cancellationToken);
+                var issue = await DownloadAndInstallAsync(update, cancellationToken);
+                if (issue is not null)
+                {
+                    issues.Add(issue);
+                    ToolkitLog.Warning("Lenovo update: " + issue.Format(false));
+                    continue;
+                }
                 rebootNeeded |= DriverUpdateController.RequiresRestart(
                     update.RebootType);
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                failed.Add(update.PackageId);
+                issues.Add(new(update.PackageId, null, false, false, ex.Message));
                 ToolkitLog.Error(
                     $"Independent Lenovo update {update.PackageId} failed.",
                     ex);
             }
         }
         return new(
-            failed.Count == 0 ? "Success" : "PartialFailure",
+            issues.Count == 0 ? "Success" : "PartialFailure",
             rebootNeeded,
-            failed);
+            issues.Select(issue => issue.PackageId).ToArray()) { Issues = issues };
+    }
+
+    internal static DriverInstallIssue? ClassifyInstallerExit(DriverUpdateItem update, int exitCode)
+    {
+        var plan = update.InstallPlan!;
+        return plan.SuccessExitCodes.Contains(exitCode) ? null :
+            new(update.PackageId, exitCode, plan.CancelExitCodes.Contains(exitCode), plan.UseBiosWizard);
     }
 
     internal static IReadOnlyList<DriverCatalogEntry> ParseCatalog(
@@ -478,7 +492,7 @@ internal static class LenovoDriverCatalogService
         else
             return null;
 
-        var successCodes = (install?.Attribute("rc")?.Value ?? "0")
+        static int[] ExitCodes(string? csv) => (csv ?? "")
             .Split(',', StringSplitOptions.RemoveEmptyEntries |
                         StringSplitOptions.TrimEntries)
             .Select(value => int.TryParse(
@@ -490,18 +504,43 @@ internal static class LenovoDriverCatalogService
             .Select(value => value!.Value)
             .Distinct()
             .ToArray();
+        var successCodes = ExitCodes(install?.Attribute("rc")?.Value);
         if (successCodes.Length == 0)
             successCodes = [0];
 
+        // Lenovo's R2CN61WW README documents launching this signed EXE without
+        // arguments. Its silent mode maps distinct flash errors to the same 259.
+        bool useWizard = fileName.Equals("r2cn61ww.exe", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(package.Attribute("id")?.Value, "r2cn61ww", StringComparison.OrdinalIgnoreCase) &&
+            arguments.Equals("-s", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(sha256, "7C4C3D62F4A2D6FE3F667511AEA5497A08B0764F60A5338A57F6C992E8108D16", StringComparison.OrdinalIgnoreCase);
         return new(
             ValidateLenovoUri(new Uri(descriptorUri, fileName)),
             fileName,
             sha256!.ToUpperInvariant(),
             arguments,
-            successCodes);
+            successCodes) { CancelExitCodes = ExitCodes(install?.Attribute("rccancel")?.Value), UseBiosWizard = useWizard };
     }
 
-    private static async Task DownloadAndInstallAsync(
+    // This release's platform.ini enables both AC and battery checks and
+    // requires BatteryLifePercent to be strictly greater than BatteryBound=30.
+    internal static DriverInstallIssue? CheckBiosPower(DriverUpdateItem update,
+        (bool? OnAc, bool? HasBattery, int? ChargePercent) power)
+    {
+        if (update.InstallPlan?.UseBiosWizard != true) return null;
+        var (onAc, present, percent) = power;
+        if (present == false)
+            return new(update.PackageId, null, false, true, "Lenovo requires a connected battery.", "联想要求连接电池。");
+        if (percent is <= 30)
+            return new(update.PackageId, null, false, true,
+                $"Battery at {percent}%. Connect AC and charge to at least 31% before installing.",
+                $"当前电量 {percent}%。请接通电源，充至至少 31% 后再安装。");
+        if (onAc == false)
+            return new(update.PackageId, null, false, true, "Connect AC power before installing.", "请接通外接电源后再安装。");
+        return null; // Unknown readings are checked by the Lenovo wizard itself.
+    }
+
+    private static async Task<DriverInstallIssue?> DownloadAndInstallAsync(
         DriverUpdateItem update,
         CancellationToken cancellationToken)
     {
@@ -509,6 +548,8 @@ internal static class LenovoDriverCatalogService
             throw new InvalidOperationException("This package does not meet its installation prerequisites.");
         var plan = update.InstallPlan ?? throw new InvalidOperationException(
             "The update has no validated installation plan.");
+        if (plan.UseBiosWizard && CheckBiosPower(update, BatteryInformationReader.ReadSystemPowerStatus()) is { } powerIssue)
+            return powerIssue;
         var packageDirectory = Path.Combine(
             CacheDirectory(),
             "packages",
@@ -537,7 +578,17 @@ internal static class LenovoDriverCatalogService
         }
 
         VerifyInstallerTrust(installerPath);
-        var arguments = plan.Arguments
+        if (plan.UseBiosWizard && CheckBiosPower(update, BatteryInformationReader.ReadSystemPowerStatus()) is { } changedPower)
+            return changedPower;
+        var start = CreateInstallerStartInfo(plan, installerPath);
+        ToolkitLog.Info($"Launching validated Lenovo installer for {update.PackageId} ({(plan.UseBiosWizard ? "official wizard" : "catalog command")}).");
+        return ClassifyInstallerExit(update, await RunInstallerAsync(start, update.IsFirmware, cancellationToken));
+    }
+
+    internal static ProcessStartInfo CreateInstallerStartInfo(DriverUpdateInstallPlan plan, string installerPath)
+    {
+        var packageDirectory = Path.GetDirectoryName(installerPath)!;
+        var arguments = plan.UseBiosWizard ? "" : plan.Arguments
             .Replace(
                 "%PACKAGEPATH%\\TMP",
                 Quote(Path.Combine(packageDirectory, "TMP")),
@@ -546,22 +597,27 @@ internal static class LenovoDriverCatalogService
                 "%PACKAGEPATH%",
                 Quote(packageDirectory),
                 StringComparison.OrdinalIgnoreCase);
-        ToolkitLog.Info(
-            $"Launching validated Lenovo installer for {update.PackageId}.");
-        using var process = Process.Start(new ProcessStartInfo
+        return new ProcessStartInfo
         {
             FileName = installerPath,
             Arguments = arguments,
             WorkingDirectory = packageDirectory,
             UseShellExecute = false,
-            CreateNoWindow = true
-        }) ?? throw new InvalidOperationException(
+            CreateNoWindow = !plan.UseBiosWizard
+        };
+    }
+
+    internal static async Task<int> RunInstallerAsync(ProcessStartInfo start, bool firmware, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var process = Process.Start(start) ?? throw new InvalidOperationException(
             "The validated Lenovo installer did not start.");
         try
         {
-            await process.WaitForExitAsync(cancellationToken);
+            // Once launched, only the vendor utility can safely stop a flash.
+            await process.WaitForExitAsync(firmware ? CancellationToken.None : cancellationToken);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!firmware)
         {
             try
             {
@@ -573,12 +629,7 @@ internal static class LenovoDriverCatalogService
             }
             throw;
         }
-        if (!plan.SuccessExitCodes.Contains(process.ExitCode))
-        {
-            throw new Win32Exception(
-                process.ExitCode,
-                $"The Lenovo installer returned exit code {process.ExitCode}.");
-        }
+        return process.ExitCode;
     }
 
     private static DriverSystemSnapshot CaptureSystemSnapshot()

@@ -40,14 +40,17 @@ internal static class BatteryInformationReader
 
     public static bool TryGetAcConnectionState(out bool isAcConnected)
     {
-        if (Native.GetSystemPowerStatus(out var status))
-        {
-            isAcConnected = status.ACLineStatus == 1;
-            return status.ACLineStatus is 0 or 1;
-        }
+        var state = ReadSystemPowerStatus();
+        isAcConnected = state.OnAc == true;
+        return state.OnAc.HasValue;
+    }
 
-        isAcConnected = false;
-        return false;
+    internal static (bool? OnAc, bool? HasBattery, int? ChargePercent) ReadSystemPowerStatus()
+    {
+        if (!Native.GetSystemPowerStatus(out var status)) return default;
+        return (status.ACLineStatus switch { 0 => false, 1 => true, _ => null },
+            status.BatteryFlag == 255 ? null : (status.BatteryFlag & 128) == 0,
+            status.BatteryLifePercent <= 100 ? status.BatteryLifePercent : null);
     }
 
     public static BatteryInformationSnapshot Read()

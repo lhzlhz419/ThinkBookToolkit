@@ -56,10 +56,7 @@ internal sealed class ToolkitDriverUpdatePage : ToolkitPageBase
         if (Runtime.DriverInstallations.IsBusy)
             _status.Text = L("驱动更新正在后台排队或安装，切换页面不会中断任务。", "Driver updates are queued or installing in the background. Navigation will not interrupt them.");
         else if (Runtime.DriverInstallations.LastResult is { } result)
-            _status.Text = result.FailedPackageIds.Count > 0
-                ? L("部分更新安装失败，请重新扫描。", "Some updates failed. Scan again for details.")
-                : result.RebootNeeded ? L("更新安装完成，需要重新启动电脑。", "Updates installed. Restart the PC to finish.")
-                : L("更新安装完成。", "Updates installed.");
+            _status.Text = InstallationSummary(result);
     }
 
     public override void Dispose()
@@ -166,11 +163,7 @@ internal sealed class ToolkitDriverUpdatePage : ToolkitPageBase
         IReadOnlyCollection<DriverUpdateItem> updates,
         bool installingAll)
     {
-        var includesFirmware = updates.Any(update =>
-            update.Category.Contains("BIOS", StringComparison.OrdinalIgnoreCase) ||
-            update.Category.Contains("firmware", StringComparison.OrdinalIgnoreCase) ||
-            update.Name.Contains("BIOS", StringComparison.OrdinalIgnoreCase) ||
-            update.Name.Contains("firmware", StringComparison.OrdinalIgnoreCase));
+        var includesFirmware = updates.Any(update => update.IsFirmware);
         var compatibilityWarnings = string.Join("\n\n", updates
             .Where(update => !string.IsNullOrWhiteSpace(update.ApplicabilityWarning))
             .Select(update => update.Name + "\n" + update.ApplicabilityWarning));
@@ -186,6 +179,10 @@ internal sealed class ToolkitDriverUpdatePage : ToolkitPageBase
                 $"Lenovo will download and install all {updates.Count} update(s). Devices or applications may be temporarily unavailable. Continue?")
             : L("此项目不满足目录声明的全部安装条件。仍要下载并安装吗？",
                 "This package does not meet all prerequisites declared by the catalog. Download and install anyway?");
+        if (updates.Any(update => update.InstallPlan?.UseBiosWizard == true))
+            warning += "\n\n" + L(
+                "此版本要求连接交流电且电量至少 31%。请在联想 BIOS 向导中确认更新，完成后电脑可能自动重启。",
+                "This version requires AC power and at least 31% battery. Confirm the update in the Lenovo BIOS wizard. The PC may restart automatically when it finishes.");
         if (compatibilityWarnings.Length > 0)
             warning = compatibilityWarnings + "\n\n" + warning;
         return ToolkitMessageBox.Show(
@@ -232,18 +229,7 @@ internal sealed class ToolkitDriverUpdatePage : ToolkitPageBase
                     result.FailedPackageIds,
                     StringComparer.OrdinalIgnoreCase)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (result.FailedPackageIds.Count > 0)
-            {
-                completionMessage = L(
-                    $"部分更新未安装成功（{result.FailedPackageIds.Count} 项）。请重新扫描或打开 Lenovo Vantage 查看详情。",
-                    $"Some updates were not installed ({result.FailedPackageIds.Count}). Scan again or open Lenovo Vantage for details.");
-            }
-            else
-            {
-                completionMessage = result.RebootNeeded
-                    ? L("更新安装完成，需要重新启动电脑。", "Updates installed. Restart the PC to finish.")
-                    : L("更新安装完成。", "Updates installed.");
-            }
+            completionMessage = InstallationSummary(result);
         }
         catch (Exception ex)
         {
@@ -282,6 +268,16 @@ internal sealed class ToolkitDriverUpdatePage : ToolkitPageBase
         }
     }
 
+    private string InstallationSummary(DriverUpdateInstallResult result)
+    {
+        if (result.FailedPackageIds.Count == 0)
+            return result.RebootNeeded ? L("安装程序执行成功，请重启以完成更新。", "Installer finished successfully. Restart to complete the update.")
+                : L("更新安装完成。", "Updates installed.");
+        var details = result.Issues.Count > 0 ? result.Issues.Select(issue => issue.Format(Runtime.IsChinese)) : result.FailedPackageIds;
+        var message = L("以下更新未完成：", "These updates did not complete:") + "\n" + string.Join("\n", details);
+        return result.RebootNeeded ? message + "\n" + L("其他已安装的更新需要重启。", "Other installed updates require a restart.") : message;
+    }
+
     private void RenderUpdates(IReadOnlyList<DriverUpdateItem> updates)
     {
         _updates.Children.Clear();
@@ -295,7 +291,9 @@ internal sealed class ToolkitDriverUpdatePage : ToolkitPageBase
                 metadata.Add(L("当前 ", "Current ") + update.CurrentVersion);
             if (!string.IsNullOrWhiteSpace(update.Severity))
                 metadata.Add(update.Severity);
-            if (!string.IsNullOrWhiteSpace(update.RebootType))
+            if (update.InstallPlan?.UseBiosWizard == true)
+                metadata.Add(L("联想向导 · 可能自动重启", "Lenovo wizard · may restart automatically"));
+            else if (!string.IsNullOrWhiteSpace(update.RebootType))
                 metadata.Add(DriverUpdateController.FormatRebootType(
                     update.RebootType,
                     Runtime.IsChinese));
