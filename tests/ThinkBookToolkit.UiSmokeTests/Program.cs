@@ -5512,6 +5512,7 @@ internal static class Program
             BetaCpuPowerKind.AmdPbo);
         try
         {
+            VerifyMmioApplyKeepsLocks();
             using var betaOnlyRuntime = new ToolkitRuntimeService(
                 new AppSettings
                 {
@@ -5544,6 +5545,40 @@ internal static class Program
     }
 
 
+    private static void VerifyMmioApplyKeepsLocks()
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        using var runtime = new ToolkitRuntimeService(new AppSettings { UseIntelMmioCpuPower = true }, persistSystemSessionState: false);
+        runtime.SetReportForTesting(new FeatureAvailabilityReport([
+            new(FeatureIds.IntelMmioCpuPower, "性能", "MMIO", true, "fixture")]));
+        var original = new PowerSettingsState(20, 85, 0, 32, 0, 0, 0, 0)
+        {
+            BetaCpuPowerKind = BetaCpuPowerKind.IntelMmio,
+            AvailableSettings = PowerSettingAvailability.CpuPl1 | PowerSettingAvailability.CpuPl2 | PowerSettingAvailability.CpuTurboTimeLimit
+        };
+        runtime.SetSnapshotForTesting(ToolkitRuntimeSnapshot.Empty with { ItsMode = ItsMode.Intelligent, PowerSettings = original });
+        using var page = new ToolkitPerformancePage(runtime);
+        GetPrivateField<Button>(page, "_togglePowerEditor").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        page.GetType().GetMethod("ApplyPowerState", flags)!.Invoke(page, [original, true]);
+        Assert(runtime.TrySetPowerSettingLock(PowerSetting.CpuPl1, true, original, out _) &&
+               runtime.TrySetPowerSettingLock(PowerSetting.CpuPl2, true, original, out _), "Cannot enable MMIO lock fixture.");
+        var editors = GetPrivateField<System.Collections.IDictionary>(page, "_powerEditors");
+        var pl1 = editors["CpuPl1"]!;
+        ((TextBox)pl1.GetType().GetProperty("TextBox")!.GetValue(pl1)!).Text = "40";
+        object?[] args = [null, null];
+        Assert((bool)page.GetType().GetMethod("TryCollectPower", flags)!.Invoke(page, args)!, "MMIO power draft rejected.");
+        var draft = (PowerSettingsState)args[0]!;
+        Assert(draft == (original with { CpuPl1 = 40 }), "Applying one edit changed the MMIO backend or unrelated target fields.");
+        // Exercise the post-write path with simulated firmware feedback.
+        typeof(ToolkitRuntimeService).GetMethod("UpdatePowerLockTargetAfterApply", flags)!.Invoke(runtime, [draft with { CpuPl1 = 38 }, draft]);
+        page.GetType().GetMethod("SyncPowerLockControls", flags)!.Invoke(page, [true]);
+        var toggles = GetPrivateField<Dictionary<PowerSetting, CheckBox>>(page, "_powerLockToggles");
+        var saved = CurveProfileStore.LoadSettings().PowerSettingsLocksByMode[ItsMode.Intelligent.ToString()];
+        Assert(toggles[PowerSetting.CpuPl1].IsChecked == true && toggles[PowerSetting.CpuPl2].IsChecked == true &&
+               saved.Locks.CpuPl1 && saved.Locks.CpuPl2 && saved.Target == draft &&
+               PowerLockAcceptancePolicy.Effective(saved)?.CpuPl1 == 38, "MMIO locks, requested limits or readback lost after apply and reload.");
+    }
+
     private static void VerifySensorRecordingContracts()
     {
         (ushort, byte, byte, byte)[] cores = [(0,0,2,0), (0,1,0,0), (0,2,0,1), (0,3,0,1)];
@@ -5551,6 +5586,10 @@ internal static class Program
             TemperatureReader.FindLowPowerCores(cores, 0xb0670, (_, _) => 0).Count == 0,
             "SoC core cache grouping must be specific to supported Intel topologies.");
         Assert(TemperatureReader.TryParseCpuCoreIndex(
+                   "E-Core #9", "/intelcpu/0/clock/13", out var ninthEfficient) && ninthEfficient == 12 &&
+               TemperatureReader.TryParseCpuCoreIndex(
+                   "E-Core #10", "/intelcpu/0/clock/14", out var tenthEfficient) && tenthEfficient == 13 &&
+               TemperatureReader.TryParseCpuCoreIndex(
                    "CPU Core #7",
                    "/intelcpu/0/clock/7",
                    out var namedCore) && namedCore == 6 &&

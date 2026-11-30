@@ -2357,37 +2357,36 @@ internal sealed class ToolkitPerformancePage : ToolkitPageBase,
             _powerEditors.TryGetValue(key, out var editor) && editor.View.Visibility == Visibility.Visible
                 ? editor.Value
                 : fallback;
-        state = new PowerSettingsState(
-            Editor("CpuPl1", confirmed.CpuPl1),
-            Editor("CpuPl2", confirmed.CpuPl2),
-            Editor("CpuTemperature", confirmed.CpuTemperatureLimit),
-            _powerEditors.ContainsKey("TurboTime")
+        int? OptionalEditor(string key, int? fallback) => fallback.HasValue ? Editor(key, fallback.Value) : null;
+        state = confirmed with
+        {
+            CpuPl1 = Editor("CpuPl1", confirmed.CpuPl1),
+            CpuPl2 = Editor("CpuPl2", confirmed.CpuPl2),
+            CpuTemperatureLimit = Editor("CpuTemperature", confirmed.CpuTemperatureLimit),
+            CpuTurboTimeLimit = _powerEditors.ContainsKey("TurboTime")
                 ? Editor("TurboTime", confirmed.CpuTurboTimeLimit)
                 : turboAvailable ? Selected<int>(_turboTime)!.Value : confirmed.CpuTurboTimeLimit,
-            Editor("GpuBoost", confirmed.GpuPowerBoost),
-            Editor("GpuTgp", confirmed.GpuConfigurableTgp),
-            Editor("GpuTemperature", confirmed.GpuTemperatureLimit),
-            Editor("GpuToCpu", confirmed.GpuToCpuDynamicBoost),
-            confirmed.IsAvailable(PowerSetting.Atpp) && _powerEditors.TryGetValue("Atpp", out var atpp)
+            GpuPowerBoost = Editor("GpuBoost", confirmed.GpuPowerBoost),
+            GpuConfigurableTgp = Editor("GpuTgp", confirmed.GpuConfigurableTgp),
+            GpuTemperatureLimit = Editor("GpuTemperature", confirmed.GpuTemperatureLimit),
+            GpuToCpuDynamicBoost = Editor("GpuToCpu", confirmed.GpuToCpuDynamicBoost),
+            Atpp = confirmed.IsAvailable(PowerSetting.Atpp) && _powerEditors.TryGetValue("Atpp", out var atpp)
                 ? atpp.Value
-                : confirmed.Atpp)
-        {
-            AvailableSettings = confirmed.AvailableSettings,
+                : confirmed.Atpp,
             NvPcfAcTargetTppLimit =
-                Editor("NvTargetTpp", confirmed.NvPcfAcTargetTppLimit ?? 0),
+                OptionalEditor("NvTargetTpp", confirmed.NvPcfAcTargetTppLimit),
             NvPcfAcDefaultGpuLimit =
-                Editor("NvDefaultGpu", confirmed.NvPcfAcDefaultGpuLimit ?? 0),
+                OptionalEditor("NvDefaultGpu", confirmed.NvPcfAcDefaultGpuLimit),
             NvPcfAcMinGpuLimit =
-                Editor("NvMinGpu", confirmed.NvPcfAcMinGpuLimit ?? 0),
+                OptionalEditor("NvMinGpu", confirmed.NvPcfAcMinGpuLimit),
             NvPcfAcMaxGpuLimit =
-                Editor("NvMaxGpu", confirmed.NvPcfAcMaxGpuLimit ?? 0),
+                OptionalEditor("NvMaxGpu", confirmed.NvPcfAcMaxGpuLimit),
             NvPcfDynamicBoostEnabled = confirmed.IsAvailable(
                     PowerSetting.NvPcfDynamicBoost)
                 ? _nvDynamicBoost.IsChecked == true
                 : confirmed.NvPcfDynamicBoostEnabled,
             NvApiGpuTemperatureLimit =
-                Editor("NvGpuTemperature",
-                    confirmed.NvApiGpuTemperatureLimit ?? 0)
+                OptionalEditor("NvGpuTemperature", confirmed.NvApiGpuTemperatureLimit)
         };
         error = string.Empty;
         return true;

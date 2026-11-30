@@ -26,6 +26,7 @@ public sealed class TemperatureReader : IDisposable
     private readonly object _sampleLock = new();
     private long _lastSuccessfulSample;
     private readonly Dictionary<(string Name, string Identifier), CoreClockKind> _coreClockClasses = new();
+    private bool _loggedLpeChannels;
 
     internal static IReadOnlyDictionary<int, byte>
         HybridCoreEfficiencyClassesForTesting() =>
@@ -210,7 +211,12 @@ public sealed class TemperatureReader : IDisposable
 
         var lowPowerClocks = cpuSensors.Where(sensor => sensor.SensorType == SensorType.Clock &&
                 IsHybridCoreClock(sensor, CoreClockKind.LowPowerEfficiency) && IsPlausibleClock(sensor.Value))
-            .Select(sensor => sensor.Value).ToArray();
+            .ToArray();
+        if (!_loggedLpeChannels && lowPowerClocks.Length > 0)
+        {
+            ToolkitLog.Info("LPE clock sensors: " + string.Join(", ", lowPowerClocks.Select(sensor => $"{sensor.Identifier} ({sensor.Name})")));
+            _loggedLpeChannels = true;
+        }
 
         var memoryTemperatures = sensors
             .Where(sensor => sensor.SensorType == SensorType.Temperature)
@@ -259,7 +265,7 @@ public sealed class TemperatureReader : IDisposable
                 efficiencyCoreClocks.Length > 0
                     ? efficiencyCoreClocks.Average()
                     : null,
-            CpuLpeAverageClockMhz = lowPowerClocks.Length > 0 ? lowPowerClocks.Average() : null,
+            CpuLpeAverageClockMhz = lowPowerClocks.Length > 0 ? lowPowerClocks.Average(sensor => sensor.Value) : null,
             CpuMaximumClockMhz = cpuClocks.Length > 0
                 ? cpuClocks.Max()
                 : null,
@@ -395,7 +401,9 @@ public sealed class TemperatureReader : IDisposable
                 rootName,
                 rootType,
                 rootIdentifier,
-                hardwarePath + "/" + sensor.Name,
+                sensor.SensorType == SensorType.Clock && rootType == HardwareType.Cpu
+                    ? sensor.Identifier.ToString()
+                    : hardwarePath + "/" + sensor.Name,
                 sensor.SensorType,
                 sensor.Value.Value));
         }
@@ -542,6 +550,15 @@ public sealed class TemperatureReader : IDisposable
         string? identifier,
         out int index)
     {
+        // IntelCpu numbers clock channels across all cores (i + 1), while
+        // display names such as E-Core #9 are numbered within each core type.
+        var id = Regex.Match(identifier ?? "", @"^/intelcpu/\d+/clock/(\d+)$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (id.Success)
+        {
+            index = int.TryParse(id.Groups[1].Value, out var channel) && channel > 0 ? channel - 1 : -1;
+            return index >= 0;
+        }
         var match = Regex.Match(
             name ?? string.Empty,
             @"(?:core|核心)\s*#?\s*(\d+)",
