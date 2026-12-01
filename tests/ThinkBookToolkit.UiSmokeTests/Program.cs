@@ -5975,7 +5975,7 @@ internal static class Program
             osd.ApplySettings();
             osd.RefreshForTesting();
             osd.SetFpsForTesting(fpsSample);
-            Assert(osd.Topmost && osd.AllowsTransparency &&
+            Assert(osd.Topmost && !osd.AllowsTransparency &&
                    !osd.ShowInTaskbar &&
                    osd.VisibleSensorCountForTesting > 10 &&
                    ContainsText(osd, "61.5 °C") &&

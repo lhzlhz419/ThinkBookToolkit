@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Media;
 
 namespace ThinkBookToolkit;
 
@@ -16,7 +17,10 @@ internal abstract class UiAccessOverlayWindow : Window
     private const int GwlExStyle = -20;
     private const int WmStyleChanging = 0x007C;
     private const int WmWindowPosChanging = 0x0046;
+    private const int WmDwmCompositionChanged = 0x031e;
     private const int WsExTransparent = 0x00000020;
+    private const int WsExLayered = 0x00080000;
+    private const uint LwaAlpha = 2;
     private const int WsExToolWindow = 0x00000080;
     private const int WsExNoActivate = 0x08000000;
     private const int SwpNoSize = 0x0001;
@@ -31,6 +35,12 @@ internal abstract class UiAccessOverlayWindow : Window
 
     protected UiAccessOverlayWindow()
     {
+        // WPF per-pixel windows synchronously wait for the render thread in
+        // HwndTarget.OnResize. During a DPI change that thread can be inside
+        // UpdateLayeredWindowIndirect sending a message back to this HWND.
+        // Keep a regular top-level WPF render target and let DWM blend its alpha.
+        WindowStyle = WindowStyle.None;
+        Background = Brushes.Transparent;
         ShowInTaskbar = false;
         ShowActivated = false;
         Focusable = false;
@@ -70,8 +80,27 @@ internal abstract class UiAccessOverlayWindow : Window
     {
         _source = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
         _source?.AddHook(WndProc);
+        ApplyCompositedBackground();
         ApplyOverlayStyles();
         EscalateZOrder();
+    }
+
+    private void ApplyCompositedBackground()
+    {
+        if (_source?.CompositionTarget is not { } target) return;
+        var margins = new Margins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+        int hr = DwmExtendFrameIntoClientArea(_source.Handle, ref margins);
+        target.BackgroundColor = hr >= 0 ? Colors.Transparent : SystemColors.WindowColor;
+        if (hr < 0) ToolkitLog.Warning($"DWM overlay transparency unavailable (0x{hr:X8}).");
+    }
+
+    private int OverlayStyles(int style)
+    {
+        style |= WsExToolWindow | WsExNoActivate;
+        // A system-managed layered HWND lets mouse input pass to other
+        // processes. Constant alpha 255 preserves the visual's own colors.
+        return _clickThrough ? style | WsExTransparent | WsExLayered
+            : style & ~(WsExTransparent | WsExLayered);
     }
 
     private void ApplyOverlayStyles()
@@ -79,13 +108,12 @@ internal abstract class UiAccessOverlayWindow : Window
         var handle = new WindowInteropHelper(this).Handle;
         if (handle == IntPtr.Zero)
             return;
-        var style = GetWindowLongPtr(handle, GwlExStyle).ToInt64();
-        style |= WsExToolWindow | WsExNoActivate;
+        var style = (int)GetWindowLongPtr(handle, GwlExStyle).ToInt64();
+        var wanted = OverlayStyles(style);
+        if (style != wanted)
+            _ = SetWindowLongPtr(handle, GwlExStyle, new IntPtr(wanted));
         if (_clickThrough)
-            style |= WsExTransparent;
-        else
-            style &= ~WsExTransparent;
-        _ = SetWindowLongPtr(handle, GwlExStyle, new IntPtr(style));
+            _ = SetLayeredWindowAttributes(handle, 0, 255, LwaAlpha);
     }
 
     private IntPtr WndProc(
@@ -99,9 +127,7 @@ internal abstract class UiAccessOverlayWindow : Window
             wParam.ToInt32() == GwlExStyle)
         {
             var value = Marshal.PtrToStructure<StyleStruct>(lParam);
-            value.StyleNew |= WsExToolWindow | WsExNoActivate;
-            if (_clickThrough)
-                value.StyleNew |= WsExTransparent;
+            value.StyleNew = OverlayStyles(value.StyleNew);
             Marshal.StructureToPtr(value, lParam, false);
             handled = true;
         }
@@ -112,6 +138,10 @@ internal abstract class UiAccessOverlayWindow : Window
             Marshal.StructureToPtr(value, lParam, false);
             handled = true;
         }
+        else if (message == WmDwmCompositionChanged)
+        {
+            ApplyCompositedBackground();
+        }
         else if ((uint)message == TaskbarCreatedMessage)
         {
             ApplyOverlayStyles();
@@ -120,6 +150,16 @@ internal abstract class UiAccessOverlayWindow : Window
         }
         return IntPtr.Zero;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Margins { public int Left, Right, Top, Bottom; }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmExtendFrameIntoClientArea(IntPtr window, ref Margins margins);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetLayeredWindowAttributes(IntPtr window, uint colorKey, byte alpha, uint flags);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct StyleStruct

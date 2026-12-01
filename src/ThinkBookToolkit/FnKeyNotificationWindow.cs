@@ -15,9 +15,6 @@ internal sealed class FnKeyNotificationWindow : UiAccessOverlayWindow
     internal FnKeyNotificationWindow(bool isDark)
     {
         var palette = ToolkitPalette.For(isDark);
-        WindowStyle = WindowStyle.None;
-        AllowsTransparency = true;
-        Background = Brushes.Transparent;
         ShowInTaskbar = false;
         ShowActivated = false;
         Focusable = false;

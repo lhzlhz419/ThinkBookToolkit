@@ -98,9 +98,6 @@ internal sealed class ToolkitOsdWindow : UiAccessOverlayWindow
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _latestSnapshot = runtime.Snapshot;
         Title = "ThinkBook Toolkit OSD";
-        AllowsTransparency = true;
-        Background = Brushes.Transparent;
-        WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.NoResize;
         ShowInTaskbar = false;
         Topmost = true;
@@ -718,9 +715,11 @@ internal sealed class ToolkitOsdWindow : UiAccessOverlayWindow
             var desiredTop = preferred is null ? window.Top : work.Top + preferred.OffsetY * dpi.DpiScaleY;
             var left = OsdPlacementPolicy.Position(desiredLeft, window.Width, work.Left, work.Right, anchors.X);
             var top = OsdPlacementPolicy.Position(desiredTop, window.Height, work.Top, work.Bottom, anchors.Y);
-            _ = SetWindowPos(new WindowInteropHelper(this).Handle, IntPtr.Zero,
-                (int)Math.Round(left), (int)Math.Round(top), 0, 0,
-                SwpNoSize | SwpNoZOrder | SwpNoActivate);
+            var x = (int)Math.Round(left);
+            var y = (int)Math.Round(top);
+            if (window.Left != x || window.Top != y)
+                _ = SetWindowPos(new WindowInteropHelper(this).Handle, IntPtr.Zero,
+                    x, y, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate);
             _background.InvalidateVisual();
         }
         finally { _layoutBusy = _settingPosition = false; }

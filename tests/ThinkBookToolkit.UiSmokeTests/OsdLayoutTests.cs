@@ -2,10 +2,12 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -166,6 +168,20 @@ internal static class OsdLayoutTests
         settings.HorizontalY = SystemParameters.WorkArea.Top + 10;
         settings.HorizontalXAnchor = OsdSnapAnchor.End;
         osd.Show();
+        // Verify the production HWND after WPF has initialized its render target.
+        // WPF's application-managed layered path waits for a render flush on resize.
+        var handle = new WindowInteropHelper(osd).Handle;
+        var target = HwndSource.FromHwnd(handle)!.CompositionTarget!;
+        var previousFixed = settings.FixedPosition;
+        foreach (var fixedPosition in new[] { true, false, true, previousFixed })
+        {
+            settings.FixedPosition = fixedPosition;
+            osd.ApplySettings();
+            var exStyle = GetWindowLongW(handle, -20);
+            const int inputMask = 0x80000 | 0x20; // WS_EX_LAYERED | WS_EX_TRANSPARENT
+            Check(!target.UsesPerPixelOpacity && (exStyle & inputMask) == (fixedPosition ? inputMask : 0),
+                "OSD enabled WPF per-pixel presentation or lost its native click-through policy.");
+        }
         // This is a layout test with fixture data, not a hardware polling test.
         ((DispatcherTimer)typeof(ToolkitOsdWindow).GetField("_timer", BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(osd)!).Stop();
@@ -240,6 +256,9 @@ internal static class OsdLayoutTests
             .GetValue(osd)!).Stop();
         osd.Hide();
     }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int GetWindowLongW(IntPtr hwnd, int index);
 
     private static void CheckMonitorIdentity(OsdMonitorPlacement remembered, OsdMonitor primary)
     {
