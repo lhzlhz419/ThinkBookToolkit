@@ -69,8 +69,27 @@ internal sealed partial class ToolkitDisplayPage
             }
             var description = key switch
             {
-                "LeaveWait" => L("此设置会覆盖 Windows 的屏幕和睡眠设置。", "This overrides the Windows screen and sleep timeout."),
-                "CameraAssist" => L("使用摄像头在设备上识别人脸，减少意外锁屏。需要摄像头权限。", "Recognize faces on this device to reduce unintended locks. Requires camera access."),
+                "Approach" => L(
+                    "此功能使您能够通过 Windows Hello 面部识别登录，以一种个性化且安全的方式即时访问已启用该功能的设备。只需靠近您的设备即可登录。",
+                    "This feature enables you to enjoy a personal and secure way to get instant access to your enabled devices using facial recognition sign-in with Windows Hello. Simply approach your device to login."),
+                "AutoAdjust" => L(
+                    "此功能可调整唤醒系统的移动检测范围。",
+                    "This feature adjusts the detection range of movement to wake the system up."),
+                "ApproachDistance" => L(
+                    "选择靠近设备时能触发唤醒的最远距离。",
+                    "Choose how far away you can be when your approach wakes the device."),
+                "PresentLeave" => L(
+                    "当您离开设备时，此功能将使显示屏变暗，并/或使用现代待机模式锁定设备。当设备无人看管时，这种自动锁定功能可降低功耗和他人未经授权使用设备的可能性。",
+                    "This feature will dim the display and/or lock the device with Modern Standby mode when you move away from your device. This auto-lock capability reduces both power consumption and the chances of unauthorized use when the device is left unattended."),
+                "LeaveWait" => L(
+                    "此功能可调整未检测到您的存在时系统自动锁定的速度。\n此设置会覆盖 Windows“屏幕和睡眠”设置。",
+                    "This feature adjusts how quickly the system will auto-lock when a presence is no longer detected.\nThis setting overrides Windows “Screen and sleep” settings."),
+                "CameraAssist" => L(
+                    "此功能有助于提高智能感知性能，并避免意外的屏幕锁定，尤其是当您向后倚靠或因其他原因远离屏幕时。此功能利用设备的摄像头在设备上进行本地面部识别。Lenovo 不会访问或与任何第三方共享面部图像。需要摄像头权限。",
+                    "This feature helps to improve presence detection performance and avoid unintentional screen locks, especially when you lean back or move away from the screen. This feature utilizes your device's camera to perform facial recognition locally on your device. Facial images will not be accessed by Lenovo or shared with any third parties. Requires camera access."),
+                "Video" => L(
+                    "当您离开设备时，此功能将暂停支持的视频，并在您返回设备时恢复视频播放。",
+                    "This feature will pause supported videos when you move away from the device and resume them when you return to the device."),
                 _ => ""
             };
             var row = SettingRow(L(cn, en), description, editor);
@@ -103,7 +122,8 @@ internal sealed partial class ToolkitDisplayPage
                         finally { group.Syncing = false; }
                     }
                 };
-                advanced.Children.Add(group.UnitsRow = SettingRow(L("距离单位", "Distance units"), "", units));
+                advanced.Children.Add(group.UnitsRow = SettingRow(L("距离单位", "Distance units"),
+                    L("以米或英尺显示检测距离。", "Show detection distances in meters or feet."), units));
             }
             if (key == "LeaveWait")
             {
