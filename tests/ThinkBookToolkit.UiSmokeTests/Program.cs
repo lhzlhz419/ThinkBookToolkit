@@ -2232,10 +2232,13 @@ internal static class Program
         Assert(NvidiaPrivateTelemetryReader.DecodeMemoryChipTemperature(memoryRaw) == 56,
             "The per-chip VRAM MR-code decoder does not match the HWiNFO 6034 formula.");
         var hotSpotRaw = 0x40000000u | (2416u << 3);
-        var hotSpot = NvidiaPrivateTelemetryReader.DecodeBlackwellHotSpot(
-            [null, hotSpotRaw, 0u]);
-        Assert(hotSpot == 75.5,
-            "The RTX 50-series hot-spot decoder does not match the HWiNFO 6034 formula.");
+        Assert(NvidiaPrivateTelemetryReader.BlackwellHotSpotRegister == 0x00AD0AA0 &&
+               NvidiaPrivateTelemetryReader.DecodeBlackwellHotSpot(hotSpotRaw) == 75.5 &&
+               NvidiaPrivateTelemetryReader.DecodeBlackwellHotSpot(0x40003870u) == 56.4375 &&
+               NvidiaPrivateTelemetryReader.DecodeBlackwellHotSpot(null) is null &&
+               NvidiaPrivateTelemetryReader.DecodeBlackwellHotSpot(0u) is null &&
+               NvidiaPrivateTelemetryReader.DecodeBlackwellHotSpot(0x4000A000u) is null,
+            "The RTX 50-series hardware MAX register or its invalid-reading handling regressed.");
 
         var smartLog = new byte[512];
         WriteUInt16(smartLog, 1, 303);

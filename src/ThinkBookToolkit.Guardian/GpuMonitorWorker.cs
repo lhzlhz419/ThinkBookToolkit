@@ -1400,23 +1400,8 @@ internal sealed class GuardianNvidiaTelemetryReader
 
     private double? ReadBlackwellHotSpot(IntPtr gpu)
     {
-        double? maximum = null;
-        foreach (var rawValue in ReadRegisters(
-                     gpu,
-                     Enumerable.Range(0, 6)
-                         .Select(index => 0x00AD0A90u + (uint)index * 4u)
-                         .ToArray()))
-        {
-            if (rawValue is not { } raw || (raw & 0x40000000u) == 0)
-                continue;
-            var value = ((raw >> 3) & 0x1FFFu) / 32d;
-            if ((raw & 0x00010000u) != 0)
-                value = -value;
-            if (value is <= -40 or >= 160)
-                continue;
-            maximum = !maximum.HasValue || value > maximum.Value ? value : maximum;
-        }
-        return maximum;
+        var raw = ReadRegisters(gpu, [NvidiaPrivateTelemetryReader.BlackwellHotSpotRegister]).FirstOrDefault();
+        return NvidiaPrivateTelemetryReader.DecodeBlackwellHotSpot(raw);
     }
 
     private IReadOnlyList<uint?> ReadRegisters(IntPtr gpu, IReadOnlyList<uint> addresses)

@@ -129,24 +129,17 @@ internal sealed class NvidiaPrivateTelemetryReader
         return 2d * (code - 20);
     }
 
-    internal static double? DecodeBlackwellHotSpot(
-        IEnumerable<uint?> rawValues)
+    // Blackwell's hardware maximum of the die temperature channels in bank A.
+    internal const uint BlackwellHotSpotRegister = 0x00AD0AA0;
+
+    internal static double? DecodeBlackwellHotSpot(uint? rawValue)
     {
-        double? maximum = null;
-        foreach (var rawValue in rawValues)
-        {
-            if (rawValue is not { } raw || (raw & 0x40000000u) == 0)
-                continue;
-            var value = ((raw >> 3) & 0x1FFFu) / 32d;
-            if ((raw & 0x00010000u) != 0)
-                value = -value;
-            if (value is <= -40 or >= 160)
-                continue;
-            maximum = !maximum.HasValue || value > maximum.Value
-                ? value
-                : maximum;
-        }
-        return maximum;
+        if (rawValue is not { } raw || (raw & 0x40000000u) == 0)
+            return null;
+        var value = ((raw >> 3) & 0x1FFFu) / 32d;
+        if ((raw & 0x00010000u) != 0)
+            value = -value;
+        return value is > -40 and < 160 ? value : null;
     }
 
     private IReadOnlyList<double> ReadMemoryChipTemperatures(IntPtr gpu)
@@ -195,10 +188,7 @@ internal sealed class NvidiaPrivateTelemetryReader
 
     private double? ReadBlackwellHotSpot(IntPtr gpu)
     {
-        var addresses = Enumerable.Range(0, 6)
-            .Select(index => 0x00AD0A90u + (uint)index * 4u)
-            .ToArray();
-        return DecodeBlackwellHotSpot(ReadRegisters(gpu, addresses));
+        return DecodeBlackwellHotSpot(ReadRegisters(gpu, [BlackwellHotSpotRegister]).FirstOrDefault());
     }
 
     private IReadOnlyList<uint?> ReadRegisters(
