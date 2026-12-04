@@ -27,11 +27,15 @@ internal sealed record GpuPStateLevel(string Name, int State, bool Minimum = fal
     public override string ToString() => DisplayName;
     internal const string DefaultName = "P0.Max";
     internal bool RatedTdp => Name == "P0.TDP";
+    internal bool StateOnly => Name == "P0.None";
     internal static IReadOnlyList<GpuPStateLevel> Choices { get; } = CreateChoices();
 
     private static IReadOnlyList<GpuPStateLevel> CreateChoices()
     {
-        var choices = new List<GpuPStateLevel> { new(DefaultName, 0), new("P0.TDP", 0), new("P0.Min", 0, true) };
+        var choices = new List<GpuPStateLevel>
+        {
+            new(DefaultName, 0), new("P0.TDP", 0), new("P0.Min", 0, true), new("P0.None", 0)
+        };
         for (int state = 1; state <= 15; state++)
         {
             choices.Add(new($"P{state}.Max", state));

@@ -939,6 +939,7 @@ internal static class NvidiaPStateControl
         GpuPStateLevel level)
     {
         if (!states.TryGetValue((PerformanceStateId)level.State, out var clocks)) return null;
+        if (level.StateOnly) return 0; // Driver reports this P-State; no frequency endpoint is needed.
         var clock = clocks.FirstOrDefault(entry => entry.DomainId == PublicClockDomain.Graphics);
         if (clock is null) return null;
         if (level.RatedTdp) return 0; // LLT offers rated TDP only when the GPU reports P0.
@@ -967,9 +968,11 @@ internal static class NvidiaPStateControl
             setRatedTdp(PrivateRatedTdpControlV1.EnableRatedTdp());
             return;
         }
-        if (frequency == 0) throw new ArgumentOutOfRangeException(nameof(frequency));
+        if (!level.StateOnly && frequency == 0) throw new ArgumentOutOfRangeException(nameof(frequency));
         setRatedTdp(PrivateRatedTdpControlV1.ClearRatedTdp());
-        setClock(PrivateClockBoostLockV2.CreatePStateAndFrequencyLock((PerformanceStateId)level.State, frequency));
+        var state = (PerformanceStateId)level.State;
+        setClock(level.StateOnly ? PrivateClockBoostLockV2.CreatePStateLock(state)
+            : PrivateClockBoostLockV2.CreatePStateAndFrequencyLock(state, frequency));
     }
 
     internal static void Reset(PhysicalGPU gpu)

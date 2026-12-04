@@ -34,7 +34,7 @@ internal static class GpuOverclockRangeTests
                 new PerformanceStates20ClockEntryV1.PerformanceStates20ClockDependentFrequencyRange(900000, 2310000, default, 0, 0))]
         };
         var reported = NvidiaPStateControl.SupportedLevels(states);
-        Check(reported.SequenceEqual(["P0.Max", "P0.TDP", "P0.Min", "P8.Max", "P8.Min"]) &&
+        Check(reported.SequenceEqual(["P0.Max", "P0.TDP", "P0.Min", "P0.None", "P8.Max", "P8.Min"]) &&
             NvidiaPStateControl.FrequencyFor(states, GpuPStateLevel.Find("P0.Max")!) == 2310000 &&
             NvidiaPStateControl.FrequencyFor(states, GpuPStateLevel.Find("P0.Min")!) == 900000 &&
             NvidiaPStateControl.FrequencyFor(states, GpuPStateLevel.Find("P8.Max")!) == 210000 &&
@@ -44,6 +44,18 @@ internal static class GpuOverclockRangeTests
         PrivateClockBoostLockV2 clockWrite = default;
         void Clock(PrivateClockBoostLockV2 value) { calls.Add("clock"); clockWrite = value; }
         void Rated(PrivateRatedTdpControlV1 value) => calls.Add($"tdp:{value.Mode}");
+        var none = GpuPStateLevel.Find("P0.None")!;
+        var noClocks = new Dictionary<PerformanceStateId, IPerformanceStates20ClockEntry[]>();
+        Check(!NvidiaPStateControl.SupportedLevels(noClocks).Contains(none.Name), "P0 None requires a reported P0.");
+        noClocks[(PerformanceStateId)0] = [];
+        Check(NvidiaPStateControl.SupportedLevels(noClocks).SequenceEqual([none.Name]), "P0 None must not require a graphics frequency.");
+        NvidiaPStateControl.Apply(none, 0, Clock, Rated);
+        var entries = clockWrite.ClockBoostLocks;
+        Check(calls.SequenceEqual(["tdp:0", "clock"]) &&
+            entries.Select(c => (uint)c.ClockDomain).SequenceEqual(new uint[] { 0, 1, 4, 5 }) &&
+            entries.Select(c => (uint)c.LockMode).SequenceEqual(new uint[] { 0, 0, 1, 1 }) &&
+            entries.All(c => c.VoltageInMicroV == 0), "P0 None must release old frequency pins and request P0.");
+        calls.Clear();
         NvidiaPStateControl.Apply(GpuPStateLevel.Find("P8.Min")!, 210000, Clock, Rated);
         Check(calls.SequenceEqual(["tdp:0", "clock"]) &&
             clockWrite.ClockBoostLocks.Select(c => c.VoltageInMicroV).SequenceEqual(new uint[] {210000, 210000, 8, 8}),
@@ -79,7 +91,7 @@ internal static class GpuOverclockRangeTests
             var toggle = (CheckBox)typeof(GpuOverclockWindow).GetField("_pStateLockEnabled", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!;
             Check(toggle.IsChecked == false && combo.Items.Cast<GpuPStateLevel>().Select(l => l.Name).SequenceEqual(reported),
                 "Lock must default off and the selector must contain only reported levels.");
-            Check(combo.Items[0].ToString() == "P0 Max" && combo.Items[4].ToString() == "P8 Min" &&
+            Check(combo.Items[0].ToString() == "P0 Max" && combo.Items[3].ToString() == "P0 None" && combo.Items[5].ToString() == "P8 Min" &&
                   combo.DisplayMemberPath == nameof(GpuPStateLevel.DisplayName),
                 "The selection box and dropdown must show short P-State labels.");
             toggle.IsChecked = true;

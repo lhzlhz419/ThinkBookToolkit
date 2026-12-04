@@ -52,7 +52,7 @@ internal static class GpuMonitorRecoveryTests
         Check(client.ApplyOverclock(prefs, true).Success && Execute(client, "LOCK_STATUS").AffectedProcesses == 0,
             "Normal overclock must not touch another program's P-State lock.");
         prefs.PStateLockEnabled = true;
-        foreach (var level in new[] { "P0.Max", "P0.TDP", "P8.Min" })
+        foreach (var level in new[] { "P0.Max", "P0.None", "P0.TDP", "P8.Min" })
         {
             prefs.PStateLockLevel = level;
             Check(client.ApplyOverclock(prefs).Success && Execute(client, "LOCK_STATUS").Error == level,

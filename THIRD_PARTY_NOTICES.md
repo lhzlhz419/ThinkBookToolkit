@@ -18,7 +18,7 @@ and does not replace or modify those terms.
 | LLT.PresentMonFps | 2.0.8-pre.12 | MIT | <https://github.com/LenovoLegionToolkit-Team/PresentMonFps> |
 | Vortice.MediaFoundation | 3.8.3 | MIT | <https://github.com/amerkoleci/Vortice.Windows> |
 | Vortice.Direct3D11 | 3.8.3 | MIT | <https://github.com/amerkoleci/Vortice.Windows> |
-| NvAPIWrapper source submodule | commit `a024687` | LGPL-3.0 | <https://github.com/LenovoLegionToolkit-Team/NvAPIWrapper> |
+| NvAPIWrapper source submodule | commit `7b48ff0` | LGPL-3.0 | <https://github.com/LenovoLegionToolkit-Team/NvAPIWrapper> |
 | ZenStates-Core source submodule | v1.90 (`999cdb6`) | GPL-3.0 | <https://github.com/irusanov/ZenStates-Core> |
 | NAudio.Wasapi / NAudio.Core | 2.2.1 | MIT | <https://github.com/naudio/NAudio> |
 | Mono.Posix.NETStandard | 1.0.0 | MIT | <https://github.com/mono/mono> |
