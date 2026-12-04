@@ -36,7 +36,7 @@ internal sealed record GpuPStateLevel(string Name, int State, bool Minimum = fal
     {
         var choices = new List<GpuPStateLevel>
         {
-            new(DefaultName, 0), new("P0.TDP", 0), new("P0.Min", 0, true), new("P0.None", 0)
+            new(DynamicName, -1), new(DefaultName, 0), new("P0.TDP", 0), new("P0.Min", 0, true), new("P0.None", 0)
         };
         for (int state = 1; state <= 15; state++)
         {
@@ -44,7 +44,6 @@ internal sealed record GpuPStateLevel(string Name, int State, bool Minimum = fal
             choices.Add(new($"P{state}.Min", state, true));
             choices.Add(new($"P{state}.None", state));
         }
-        choices.Add(new(DynamicName, -1));
         return choices.AsReadOnly();
     }
 

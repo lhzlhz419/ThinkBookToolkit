@@ -34,7 +34,7 @@ internal static class GpuOverclockRangeTests
                 new PerformanceStates20ClockEntryV1.PerformanceStates20ClockDependentFrequencyRange(900000, 2310000, default, 0, 0))]
         };
         var reported = NvidiaPStateControl.SupportedLevels(states);
-        Check(reported.SequenceEqual(["P0.Max", "P0.TDP", "P0.Min", "P0.None", "P2.None", "P8.Max", "P8.Min", "P8.None", "Dynamic"]) &&
+        Check(reported.SequenceEqual(["Dynamic", "P0.Max", "P0.TDP", "P0.Min", "P0.None", "P2.None", "P8.Max", "P8.Min", "P8.None"]) &&
             NvidiaPStateControl.FrequencyFor(states, GpuPStateLevel.Find("P0.Max")!) == 2310000 &&
             NvidiaPStateControl.FrequencyFor(states, GpuPStateLevel.Find("P0.Min")!) == 900000 &&
             NvidiaPStateControl.FrequencyFor(states, GpuPStateLevel.Find("P8.Max")!) == 210000 &&
@@ -48,7 +48,7 @@ internal static class GpuOverclockRangeTests
         {
             var none = GpuPStateLevel.Find($"P{state}.None")!;
             var noClocks = new Dictionary<PerformanceStateId, IPerformanceStates20ClockEntry[]> { [(PerformanceStateId)state] = [] };
-            Check(NvidiaPStateControl.SupportedLevels(noClocks).SequenceEqual([none.Name, "Dynamic"]),
+            Check(NvidiaPStateControl.SupportedLevels(noClocks).SequenceEqual(["Dynamic", none.Name]),
                 "Only the reported P-State and dynamic mode should be offered without graphics clocks.");
             NvidiaPStateControl.Apply(none, 0, Clock, Rated);
             var entries = clockWrite.ClockBoostLocks;
@@ -94,8 +94,8 @@ internal static class GpuOverclockRangeTests
             var toggle = (CheckBox)typeof(GpuOverclockWindow).GetField("_pStateLockEnabled", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!;
             Check(toggle.IsChecked == false && combo.Items.Cast<GpuPStateLevel>().Select(l => l.Name).SequenceEqual(reported),
                 "Lock must default off and the selector must contain only reported levels.");
-            Check(combo.Items[0].ToString() == "P0 Max" && combo.Items[3].ToString() == "P0 None" && combo.Items[7].ToString() == "P8 None" &&
-                  combo.Items[8].ToString() == "动态" &&
+            Check(combo.Items[0].ToString() == "动态" && combo.Items[1].ToString() == "P0 Max" &&
+                  combo.Items[4].ToString() == "P0 None" && combo.Items[8].ToString() == "P8 None" &&
                   combo.DisplayMemberPath == nameof(GpuPStateLevel.DisplayName),
                 "The selection box and dropdown must show short P-State labels.");
             toggle.IsChecked = true;
