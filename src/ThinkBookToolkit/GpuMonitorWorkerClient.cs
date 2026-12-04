@@ -195,7 +195,8 @@ internal sealed class GpuMonitorWorkerClient : IDisposable
             }
             var payload = Convert.ToBase64String(
                 Encoding.UTF8.GetBytes(JsonSerializer.Serialize(settings)));
-            if (settings.PStateLockEnabled) _mayOwnPStateLock = true;
+            if (settings.PStateLockEnabled && settings.PStateLockLevel != GpuPStateLevel.DynamicName)
+                _mayOwnPStateLock = true;
             var result = ExecuteCommand(Guardian.GpuMonitorWorker.ApplyOverclockCommand + payload, OperationTimeout);
             if (result.PStateLockMayBeActive is { } active) _mayOwnPStateLock = active;
             if (result.Success) _appliedOverclockSignature = signature;

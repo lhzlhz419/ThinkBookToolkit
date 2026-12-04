@@ -23,11 +23,13 @@ public sealed class GpuOverclockSettings
 
 internal sealed record GpuPStateLevel(string Name, int State, bool Minimum = false)
 {
-    public string DisplayName => Name.Replace('.', ' ');
+    public string DisplayName { get; init; } = Name.Replace('.', ' ');
     public override string ToString() => DisplayName;
     internal const string DefaultName = "P0.Max";
+    internal const string DynamicName = "Dynamic";
     internal bool RatedTdp => Name == "P0.TDP";
-    internal bool StateOnly => Name == "P0.None";
+    internal bool StateOnly => Name.EndsWith(".None", StringComparison.Ordinal);
+    internal bool IsDynamic => Name == DynamicName;
     internal static IReadOnlyList<GpuPStateLevel> Choices { get; } = CreateChoices();
 
     private static IReadOnlyList<GpuPStateLevel> CreateChoices()
@@ -40,7 +42,9 @@ internal sealed record GpuPStateLevel(string Name, int State, bool Minimum = fal
         {
             choices.Add(new($"P{state}.Max", state));
             choices.Add(new($"P{state}.Min", state, true));
+            choices.Add(new($"P{state}.None", state));
         }
+        choices.Add(new(DynamicName, -1));
         return choices.AsReadOnly();
     }
 
@@ -168,7 +172,7 @@ internal static class GpuOverclockPolicy
     public static string Signature(GpuOverclockSettings value) =>
         string.Join(
             ":",
-            value.PStateLockEnabled ? value.PStateLockLevel : "dynamic",
+            value.PStateLockEnabled ? value.PStateLockLevel : "off",
             value.CoreFrequencyOffsetEnabled,
             value.MemoryFrequencyOffsetEnabled,
             value.CoreFrequencyLimitEnabled,

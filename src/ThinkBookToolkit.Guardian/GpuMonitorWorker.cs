@@ -806,8 +806,9 @@ internal sealed class GuardianNvidiaStateReader : IDisposable
                 return GpuWorkerCommandResponse.Failure(
                     "The discrete GPU is unavailable.");
             var level = settings.PStateLockEnabled ? GpuPStateLevel.Find(settings.PStateLockLevel) : null;
-            var frequency = level is null ? 0 : NvidiaPStateControl.ReadFrequency(_gpu, level);
+            var frequency = level is null || level.IsDynamic ? 0 : NvidiaPStateControl.ReadFrequency(_gpu, level);
             GuardianNvidiaOverclockController.Apply(_gpu, settings, reset);
+            if (level?.IsDynamic == true) return ReleasePState();
             if (level is not null)
             {
                 _pStateOwner = _gpu;
@@ -933,7 +934,7 @@ internal static class NvidiaPStateControl
     }
 
     internal static string[] SupportedLevels(IReadOnlyDictionary<PerformanceStateId, IPerformanceStates20ClockEntry[]> clocks) =>
-        GpuPStateLevel.Choices.Where(level => FrequencyFor(clocks, level).HasValue).Select(level => level.Name).ToArray();
+        GpuPStateLevel.Choices.Where(level => level.IsDynamic || FrequencyFor(clocks, level).HasValue).Select(level => level.Name).ToArray();
 
     internal static uint? FrequencyFor(IReadOnlyDictionary<PerformanceStateId, IPerformanceStates20ClockEntry[]> states,
         GpuPStateLevel level)

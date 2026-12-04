@@ -271,7 +271,8 @@ internal sealed class GpuOverclockWindow : Window
     {
         _ranges = response.Success && response.OverclockRanges is { } ranges ? ranges : new(null, null);
         var preferred = _preferredPState;
-        var levels = GpuPStateLevel.Choices.Where(level => _ranges.PStateLevels.Contains(level.Name)).ToArray();
+        var levels = GpuPStateLevel.Choices.Where(level => _ranges.PStateLevels.Contains(level.Name))
+            .Select(level => level.IsDynamic ? level with { DisplayName = T("动态", "Dynamic") } : level).ToArray();
         _pStateLevel.ItemsSource = levels;
         _pStateLevel.SelectedItem = Array.Find(levels, level => level.Name == preferred);
         if (_pStateLevel.SelectedIndex < 0 && _pStateLockEnabled.IsChecked != true && levels.Length > 0)

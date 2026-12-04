@@ -29,7 +29,9 @@ internal static class GpuMonitorRecoveryTests
             if (command.StartsWith(Guardian.GpuMonitorWorker.ApplyOverclockCommand, StringComparison.Ordinal))
             {
                 var settings = JsonSerializer.Deserialize<GpuOverclockSettings>(Convert.FromBase64String(command.Split(':')[1]))!;
-                if (settings.PStateLockEnabled) lockedLevel = settings.PStateLockLevel;
+                if (settings.PStateLockEnabled && settings.PStateLockLevel == "Dynamic") { lockedLevel = null; releases++; }
+                else if (settings.PStateLockEnabled) lockedLevel = settings.PStateLockLevel;
+                response = response with { PStateLockMayBeActive = lockedLevel is not null };
             }
             if (command == Guardian.GpuMonitorWorker.ReleasePStateCommand) { lockedLevel = null; releases++; }
             if (command == "LOCK_STATUS") response = new(true, lockedLevel ?? "dynamic", [], releases);
@@ -52,18 +54,27 @@ internal static class GpuMonitorRecoveryTests
         Check(client.ApplyOverclock(prefs, true).Success && Execute(client, "LOCK_STATUS").AffectedProcesses == 0,
             "Normal overclock must not touch another program's P-State lock.");
         prefs.PStateLockEnabled = true;
-        foreach (var level in new[] { "P0.Max", "P0.None", "P0.TDP", "P8.Min" })
+        foreach (var level in new[] { "P0.Max", "P0.None", "P0.TDP", "P8.Min", "P8.None" })
         {
             prefs.PStateLockLevel = level;
             Check(client.ApplyOverclock(prefs).Success && Execute(client, "LOCK_STATUS").Error == level,
                 "Changing a P-State was lost by the worker cache or IPC.");
         }
+        prefs.PStateLockLevel = "Dynamic";
+        Check(client.ApplyOverclock(prefs).Success && Execute(client, "LOCK_STATUS") is { Error: "dynamic", AffectedProcesses: 1 },
+            "Selecting dynamic mode should actively restore driver control.");
         prefs.PStateLockEnabled = false;
         Check(client.ApplyOverclock(prefs).Success && Execute(client, "LOCK_STATUS") is { Error: "dynamic", AffectedProcesses: 1 },
-            "Unchecking the P-State option did not release it.");
+            "Unchecking after dynamic mode should not reset the driver twice.");
+        prefs.PStateLockEnabled = true;
+        prefs.PStateLockLevel = "P8.None";
+        Check(client.ApplyOverclock(prefs).Success, "Could not lock P8 again after dynamic mode.");
+        prefs.PStateLockEnabled = false;
+        Check(client.ApplyOverclock(prefs).Success && Execute(client, "LOCK_STATUS") is { Error: "dynamic", AffectedProcesses: 2 },
+            "Unchecking while a lock is owned must release it.");
         prefs.PStateLockEnabled = true;
         Check(client.ApplyOverclock(prefs).Success && client.ResetOverclock().Success &&
-            Execute(client, "LOCK_STATUS") is { Error: "dynamic", AffectedProcesses: 2 }, "Restoring defaults left a driver lock.");
+            Execute(client, "LOCK_STATUS") is { Error: "dynamic", AffectedProcesses: 3 }, "Restoring defaults left a driver lock.");
         var ranges = client.ReadOverclockRanges();
         Check(ranges.Success && ranges.OverclockRanges?.Core == new GpuClockOffsetRange(-210, 720) &&
             ranges.OverclockRanges.Memory == new GpuClockOffsetRange(-1400, 4200), "Driver offset ranges did not cross the worker pipe.");
