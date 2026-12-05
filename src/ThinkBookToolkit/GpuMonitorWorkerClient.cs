@@ -25,7 +25,7 @@ internal sealed record GpuMonitorWorkerSnapshot(
     string MemoryTemperatureSensor,
     DiscreteGpuActivityState DiscreteGpuState =
         DiscreteGpuActivityState.Unknown,
-    string PerformanceState = "");
+    string PerformanceState = "", GpuSleepBlockers? Blockers = null);
 
 internal sealed class GpuMonitorWorkerClient : IDisposable
 {
@@ -93,7 +93,7 @@ internal sealed class GpuMonitorWorkerClient : IDisposable
             }
             _adapterGeneration = adapters.Generation;
 
-            if (telemetryMode == GpuTelemetryMode.Quiescing &&
+            if (telemetryMode is GpuTelemetryMode.Quiescing or GpuTelemetryMode.PoweredEject &&
                 DateTimeOffset.UtcNow < _nonNvidiaFallbackUntil)
             {
                 // Do not reopen LHM merely to obtain an iGPU fallback while
@@ -111,7 +111,9 @@ internal sealed class GpuMonitorWorkerClient : IDisposable
                         ? Guardian.GpuMonitorWorker.ReadNonNvidiaCommand
                         : DateTimeOffset.UtcNow < _nonNvidiaFallbackUntil
                             ? Guardian.GpuMonitorWorker.ReadNonNvidiaFallbackCommand
-                        : telemetryMode == GpuTelemetryMode.Quiescing
+                        : telemetryMode == GpuTelemetryMode.PoweredEject
+                            ? Guardian.GpuMonitorWorker.ReadPoweredEjectCommand
+                            : telemetryMode == GpuTelemetryMode.Quiescing
                             ? Guardian.GpuMonitorWorker.ReadQuiescingCommand
                             : Guardian.GpuMonitorWorker.ReadCommand, _responseTimeout);
                 if (response is null)
@@ -378,14 +380,14 @@ internal sealed class GpuMonitorWorkerClient : IDisposable
             // dGPU still has real clients. Once it becomes inactive Read()
             // switches to Paused and this callback ends the entire process,
             // releasing LHM, NVAPI and all native NVIDIA handles together.
-            if (mode == GpuTelemetryMode.Quiescing && _mayOwnPStateLock && _process is { HasExited: false } &&
+            if (mode is GpuTelemetryMode.Quiescing or GpuTelemetryMode.PoweredEject && _mayOwnPStateLock && _process is { HasExited: false } &&
                 _pipe is { IsConnected: true })
             {
                 _appliedOverclockSignature = string.Empty;
                 var released = ReleaseOwnedPState();
                 if (!released.Success) ToolkitLog.Warning("P-State release before GPU removal failed: " + released.Error);
             }
-            if (mode is GpuTelemetryMode.Full or GpuTelemetryMode.Quiescing)
+            if (mode is GpuTelemetryMode.Full or GpuTelemetryMode.Quiescing or GpuTelemetryMode.PoweredEject)
             {
                 return;
             }

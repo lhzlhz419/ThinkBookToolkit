@@ -1,3 +1,7 @@
+using System;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Windows.Threading;
 using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
@@ -13,7 +17,8 @@ internal sealed class GpuApplicationsWindow : Window
         bool isChinese,
         bool isDark,
         FontFamily fontFamily,
-        double fontSize)
+        double fontSize,
+        ToolkitRuntimeService? runtime = null)
     {
         if (owner is not null)
             Owner = owner;
@@ -51,32 +56,108 @@ internal sealed class GpuApplicationsWindow : Window
         });
         heading.Children.Add(new TextBlock
         {
-            Text = isChinese
-                ? "以下为 NVIDIA 驱动当前报告的非系统应用。"
-                : "These are the non-system applications currently reported by the NVIDIA driver.",
+            Text = isChinese ? "NVIDIA 列出当前持有 GPU 客户端的应用。Windows 事件显示近期的上电请求或性能查询；查询发生时显卡可能已经上电。"
+                : "NVIDIA reports current GPU clients. Windows events identify power requests and performance queries. The GPU may already be awake when queried.",
+            TextWrapping = TextWrapping.Wrap,
             Foreground = Brush(palette.Muted),
             Margin = new Thickness(0, 5, 0, 14)
         });
         root.Children.Add(heading);
 
         var content = new StackPanel();
-        if (applications.Count == 0)
+        string L(string cn, string en) => isChinese ? cn : en;
+        var scan = new Button { Content = L("采样 8 秒", "Capture for 8 seconds"), MinWidth = 104, Margin = new Thickness(0,16,10,0) };
+        var error = "";
+        bool busy = false, closed = false;
+        void Line(string text, bool title = false)
         {
-            content.Children.Add(new TextBlock
+            content.Children.Add(new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap,
+                FontWeight = title ? FontWeights.SemiBold : FontWeights.Normal,
+                Foreground = Brush(title ? palette.Text : palette.Muted), Margin = new Thickness(4,title ? 10 : 3,4,4) });
+        }
+        void Render()
+        {
+            content.Children.Clear();
+            var device = runtime?.EjectDevice;
+            var reasons = runtime?.Snapshot.Temperatures?.GpuBlockers;
+            if (device is not null)
             {
-                Text = isChinese
-                    ? "没有检测到占用独立显卡的非系统应用。"
-                    : "No non-system application using the discrete GPU was detected.",
-                Foreground = Brush(palette.Muted),
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(4, 10, 4, 10)
-            });
+                Line(L("尝试弹出", "Attempting to eject"), true);
+                Line(L("Windows 设备电源状态：", "Windows device power state: ") + device.PowerState);
+                var telemetry = runtime!.Snapshot.Temperatures;
+                var driverStatus = telemetry?.DiscreteGpuState is DiscreteGpuActivityState.Active or DiscreteGpuActivityState.Inactive or DiscreteGpuActivityState.Off
+                    ? DiscreteGpuStatusFormatter.Format(telemetry.DiscreteGpuState, telemetry.GpuPerformanceState, isChinese)
+                    : L("暂无驱动读数", "No current driver reading");
+                Line(L("NVIDIA 驱动状态：", "NVIDIA driver status: ") + driverStatus);
+            }
+            foreach (var name in device?.ActiveSiblings ?? []) Line(L("同一 PCIe 父节点的设备仍上电：", "Powered PCIe sibling: ") + name);
+            if (device is not null && reasons is not null)
+                foreach (var reason in reasons.Describe(isChinese)) Line(L("驱动报告：", "Driver: ") + reason);
+            Line(L("当前驱动客户端", "Current GPU clients"), true);
+            if (error.Length > 0) Line(error);
+            else if (applications.Count == 0) Line(L("本次未查到 GPU 客户端。", "No GPU clients reported."));
+            foreach (var application in applications) content.Children.Add(ApplicationRow(application, palette));
+            if (runtime is null) { scan.Visibility = Visibility.Collapsed; return; }
+            var status = runtime.WakeDiagnostics.Status();
+            bool canScan = device?.MatchingDeviceIds.Count == 1;
+            scan.Visibility = canScan ? Visibility.Visible : Visibility.Collapsed;
+            scan.IsEnabled = canScan && !status.Scanning;
+            if (device is null) return;
+            Line(L("近期设备操作", "Recent device operations"), true);
+            if (status.Scanning) Line(L("正在监听电源请求和 GPU 性能查询…", "Listening for power requests and GPU performance queries…"));
+            else if (status.Error is not null) Line(L("采样未完成：", "Capture incomplete: ") + status.Error);
+            else if (status.Hits.Length == 0) Line(status.LastScan == default
+                ? L("等待采样。", "Waiting for capture.")
+                : L("最近一次采样未发现匹配的进程事件。", "No matching process events in the last capture."));
+            if (status.Capture is { PowerEnabled:false }) Line(L("本次未能监听设备电源事件。", "Device power events were unavailable."));
+            if (status.Capture is { AdapterMapped:false }) Line(L("本次未取得独显的图形适配器句柄，无法归属节点性能查询。", "The GPU adapter handle was unavailable; node queries could not be attributed."));
+            foreach (var hit in status.Hits)
+            {
+                var operation = hit.Operation switch
+                {
+                    GpuWakeOperation.RequestD0 => L("请求设备进入 D0（上电）", "Requested D0 (power on)"),
+                    GpuWakeOperation.PowerTransition => L("请求切换设备电源状态（目标未知）", "Requested a device power transition (target unavailable)"),
+                    _ => L("查询 GPU 节点性能数据", "Queried GPU node performance data")
+                };
+                Line($"{hit.Name} · PID {hit.Pid} · {operation} × {hit.Count} · {hit.LastSeen:HH:mm:ss}");
+                Line(hit.Device + (hit.Path.Length > 0 ? " · " + hit.Path : ""));
+            }
         }
-        else
+        async Task RefreshClients()
         {
-            foreach (var application in applications)
-                content.Children.Add(ApplicationRow(application, palette));
+            if (runtime is null || busy || closed) return;
+            busy = true;
+            try
+            {
+                var result = await runtime.QueryDiscreteGpuApplicationsAsync();
+                applications = result.Applications;
+                error = result.Success ? "" : result.Error;
+            }
+            catch (Exception ex) { applications = []; error = ex.GetBaseException().Message; }
+            finally { busy = false; if (!closed) Render(); }
         }
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        timer.Tick += async (_, _) => await RefreshClients();
+        async Task Scan()
+        {
+            if (runtime?.EjectDevice is not { } device) return;
+            var capture = runtime.WakeDiagnostics.ScanAsync(device);
+            Render();
+            await capture;
+            if (!closed) Render();
+        }
+        scan.Click += async (_, _) => await Scan();
+        Loaded += async (_, _) =>
+        {
+            if (runtime is null) return;
+            timer.Start();
+            var query = RefreshClients();
+            if (runtime.EjectDevice is not null && runtime.WakeDiagnostics.Status().LastScan == default)
+                await Scan();
+            await query;
+        };
+        Closed += (_, _) => { closed = true; timer.Stop(); };
+        Render();
         var scroll = new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -95,8 +176,11 @@ internal sealed class GpuApplicationsWindow : Window
             HorizontalAlignment = HorizontalAlignment.Right,
             Margin = new Thickness(0, 16, 0, 0)
         };
-        Grid.SetRow(close, 2);
-        root.Children.Add(close);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        actions.Children.Add(scan);
+        actions.Children.Add(close);
+        Grid.SetRow(actions, 2);
+        root.Children.Add(actions);
         Content = root;
     }
 

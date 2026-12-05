@@ -19,6 +19,7 @@ public sealed class TemperatureReader : IDisposable
     private readonly HybridCoreTopology _hybridCoreTopology =
         HybridCoreTopology.Detect();
     private Task<GpuMonitorWorkerSnapshot?>? _gpuReadTask;
+    private long _gpuReadGeneration;
     private GpuMonitorWorkerSnapshot? _latestGpuSnapshot;
     private StorageTemperatureReader? _storageTelemetry;
     private Task<StorageTemperatureReader?>? _storageInitialization;
@@ -66,8 +67,11 @@ public sealed class TemperatureReader : IDisposable
                                 ? "P"
                                 : "E"))) + ".");
         }
-        if (_gpuMonitor is not null)
+        if (_gpuMonitor is not null && GpuTelemetryControl.SamplingState is { Mode: not GpuTelemetryMode.Paused } sampling)
+        {
+            _gpuReadGeneration = sampling.Generation;
             _gpuReadTask = Task.Run(_gpuMonitor.Read);
+        }
 
     }
 
@@ -103,6 +107,9 @@ public sealed class TemperatureReader : IDisposable
                     GpuSensor = "not found",
                     VramSensor = "not found",
                     GpuName = string.Empty,
+                    DiscreteGpuState = DiscreteGpuActivityState.Unknown,
+                    GpuPerformanceState = string.Empty,
+                    GpuBlockers = null,
                     GpuLoadPercent = null,
                     GpuMemoryLoadPercent = null,
                     GpuCoreClockMhz = null,
@@ -276,12 +283,9 @@ public sealed class TemperatureReader : IDisposable
             GpuMemoryClockMhz = isolatedGpu?.MemoryClockMhz,
             GpuHotSpotTempC = isolatedGpu?.HotSpotTemperatureC,
             VramChipTemperaturesC = isolatedGpu?.MemoryChipTemperaturesC ?? [],
-            DiscreteGpuState = isolatedGpu?.DiscreteGpuState ??
-                retainedGpu?.DiscreteGpuState ??
-                DiscreteGpuActivityState.Unknown,
-            GpuPerformanceState = isolatedGpu?.PerformanceState ??
-                retainedGpu?.GpuPerformanceState ??
-                string.Empty,
+            DiscreteGpuState = isolatedGpu?.DiscreteGpuState ?? DiscreteGpuActivityState.Unknown,
+            GpuBlockers = isolatedGpu?.Blockers,
+            GpuPerformanceState = isolatedGpu?.PerformanceState ?? string.Empty,
             PhysicalMemoryUsedGb = physicalUsed,
             PhysicalMemoryTotalGb = physicalTotal,
             VirtualMemoryUsedGb = virtualUsed,
@@ -328,30 +332,28 @@ public sealed class TemperatureReader : IDisposable
 
     private GpuMonitorWorkerSnapshot? ReadGpuSnapshotWithoutBlocking()
     {
-        if (_gpuMonitor is null ||
-            GpuTelemetryControl.Mode == GpuTelemetryMode.Paused)
-        {
-            return null;
-        }
+        if (_gpuMonitor is null) return null;
 
         lock (_gpuReadSync)
         {
-            if (_gpuReadTask is null)
+            var (mode, generation) = GpuTelemetryControl.SamplingState;
+            if (_gpuReadGeneration != generation) _latestGpuSnapshot = null;
+            if (mode == GpuTelemetryMode.Paused) return null;
+            if (_gpuReadTask is { IsCompleted: false }) return _latestGpuSnapshot;
+            if (_gpuReadTask is not null)
             {
-                _gpuReadTask = Task.Run(_gpuMonitor.Read);
-                return _latestGpuSnapshot;
+                try
+                {
+                    var result = _gpuReadTask.GetAwaiter().GetResult();
+                    if (_gpuReadGeneration == generation) _latestGpuSnapshot = result;
+                }
+                catch (Exception ex)
+                {
+                    _latestGpuSnapshot = null;
+                    ToolkitLog.Warning("Background GPU telemetry refresh failed: " + ex.Message);
+                }
             }
-            if (!_gpuReadTask.IsCompleted)
-                return _latestGpuSnapshot;
-            try
-            {
-                _latestGpuSnapshot = _gpuReadTask.GetAwaiter().GetResult();
-            }
-            catch (Exception ex)
-            {
-                ToolkitLog.Warning(
-                    "Background GPU telemetry refresh failed: " + ex.Message);
-            }
+            _gpuReadGeneration = generation;
             _gpuReadTask = Task.Run(_gpuMonitor.Read);
             return _latestGpuSnapshot;
         }

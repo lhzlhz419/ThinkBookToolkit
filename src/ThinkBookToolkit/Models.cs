@@ -19,7 +19,10 @@ public enum DiscreteGpuActivityState
     Active,
     Inactive,
     Off,
-    NotPresent
+    NotPresent,
+    PoweredOn,
+    LowPower,
+    Present
 }
 
 public sealed record TemperatureSnapshot(
@@ -48,6 +51,7 @@ public sealed record TemperatureSnapshot(
     public IReadOnlyList<double> VramChipTemperaturesC { get; init; } = [];
     public DiscreteGpuActivityState DiscreteGpuState { get; init; } =
         DiscreteGpuActivityState.Unknown;
+    internal GpuSleepBlockers? GpuBlockers { get; init; }
     public string GpuPerformanceState { get; init; } = string.Empty;
 
     public double? PhysicalMemoryUsedGb { get; init; }

@@ -692,7 +692,7 @@ internal sealed class ToolkitOverviewPage : ToolkitPageBase,
                 snapshot.Temperatures?.DiscreteGpuState ??
                     DiscreteGpuActivityState.Unknown,
                 snapshot.Temperatures?.GpuPerformanceState,
-                Runtime.IsChinese);
+                Runtime.IsChinese, snapshot.EjectPending);
         }
 
         public override void Dispose()

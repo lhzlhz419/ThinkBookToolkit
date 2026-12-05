@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -40,7 +41,17 @@ internal readonly record struct DiscreteGpuHardwareIdentity(
 internal sealed record DiscreteGpuPresenceSnapshot(
     bool Reliable,
     bool IsPresent,
-    IReadOnlyList<string> MatchingDeviceIds);
+    IReadOnlyList<string> MatchingDeviceIds,
+    DevicePowerState PowerState = DevicePowerState.Unknown)
+{
+    public IReadOnlyList<string> ActiveSiblings { get; init; } = [];
+    public IReadOnlyList<string> RelatedInstanceIds { get; init; } = [];
+}
+
+// DEVICE_POWER_STATE as reported by Windows in CM_POWER_DATA.
+internal enum DevicePowerState { Unknown, D0, D1, D2, D3 }
+
+internal sealed record GpuPresenceObservation(DiscreteGpuPresenceSnapshot Presence, bool EjectPending, GpuTelemetryMode Mode);
 
 internal static class HybridAutoGpuPolicy
 {
@@ -67,7 +78,8 @@ internal static class HybridAutoGpuPolicy
         bool isAcConnected,
         DiscreteGpuPresenceSnapshot presence,
         GpuTelemetryMode previous,
-        bool startupProtectionActive = false)
+        bool startupProtectionActive = false,
+        bool stableD0 = true)
     {
         if (!workingMode.HasValue)
         {
@@ -89,6 +101,9 @@ internal static class HybridAutoGpuPolicy
         {
             if (presence.Reliable && !presence.IsPresent)
                 return GpuTelemetryMode.IntegratedOnly;
+            if (presence.Reliable && presence.PowerState != DevicePowerState.Unknown)
+                return !startupProtectionActive && presence.PowerState == DevicePowerState.D0 && stableD0
+                    ? GpuTelemetryMode.PoweredEject : GpuTelemetryMode.Paused;
 
             // Quiescing keeps telemetry available only while the dGPU has a
             // real client. The worker changes this to Paused as soon as NVAPI
@@ -112,6 +127,29 @@ internal static class HybridAutoGpuPolicy
             ? GpuTelemetryMode.Full
             : previous;
     }
+
+    internal static bool ObserveStableD0(DevicePowerState power, long nowMs, ref long? sinceMs)
+    {
+        if (power != DevicePowerState.D0)
+        {
+            sinceMs = null;
+            return false;
+        }
+        sinceMs ??= nowMs;
+        return nowMs - sinceMs.Value >= 3000;
+    }
+
+    internal static bool ShouldNotifySleepingDevice(DiscreteGpuPresenceSnapshot device, ref int siblingWait)
+    {
+        if (!device.Reliable || !device.IsPresent || device.PowerState is not (DevicePowerState.D1 or DevicePowerState.D2 or DevicePowerState.D3))
+        {
+            siblingWait = 0;
+            return false;
+        }
+        if (device.ActiveSiblings.Count > 0 && ++siblingWait < 3) return false;
+        siblingWait = 0;
+        return true;
+    }
 }
 
 internal sealed class HybridAutoGpuManager : IDisposable
@@ -125,6 +163,15 @@ internal sealed class HybridAutoGpuManager : IDisposable
     private GpuWorkingMode? _workingMode;
     private bool _isAcConnected = true;
     private bool? _lastPresence;
+    private volatile DiscreteGpuPresenceSnapshot? _ejectDevice;
+    private long? _d0SinceMs;
+    private volatile GpuPresenceObservation _observation = new(new(false, false, []), false, GpuTelemetryMode.Full);
+    internal GpuPresenceObservation Observation => _observation;
+    internal DiscreteGpuPresenceSnapshot? EjectDevice => _ejectDevice;
+    private long _lastLowPowerNotifyMs = -15_000;
+    private int _lowPowerNotifyRunning;
+    private bool _wasReadyForEject;
+    private bool? _reconcileDirection;
     private bool _startupProtectionActive;
     private bool _suspended;
     private bool _disposed;
@@ -197,28 +244,7 @@ internal sealed class HybridAutoGpuManager : IDisposable
                 _startupProtectionActive = false;
             }
             ApplyRenderMode();
-            var presence = _presenceDetector.Capture();
-            changed = ApplyPresence(presence);
-            SyncReconcileLoop(presence);
-        }
-        finally
-        {
-            _gate.Release();
-        }
-
-        PublishPresenceChange(changed);
-    }
-
-    public async Task ObserveAsync()
-    {
-        if (_disposed || _suspended)
-            return;
-
-        bool? changed = null;
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            var presence = _presenceDetector.Capture();
+            var presence = _presenceDetector.Capture(readEjectDiagnostics: HybridAutoGpuPolicy.ShouldDisconnectDiscreteGpu(_workingMode, _isAcConnected));
             changed = ApplyPresence(presence);
             SyncReconcileLoop(presence);
         }
@@ -239,6 +265,9 @@ internal sealed class HybridAutoGpuManager : IDisposable
                 return;
 
             _suspended = true;
+            _d0SinceMs = null;
+            _ejectDevice = null;
+            _observation = new(new(false, false, []), false, GpuTelemetryMode.Paused);
             CancelReconcileLoop();
             State = HybridAutoGpuState.Suspended;
             GpuTelemetryControl.SetMode(
@@ -267,21 +296,29 @@ internal sealed class HybridAutoGpuManager : IDisposable
         if (presence.Reliable && !presence.IsPresent)
             _startupProtectionActive = false;
 
+        var expectEject = HybridAutoGpuPolicy.ShouldDisconnectDiscreteGpu(_workingMode, _isAcConnected);
+        if (expectEject && _reconcileDirection != true && (!presence.Reliable || presence.IsPresent))
+            _startupProtectionActive = true;
+        if (!expectEject || presence.Reliable)
+            _ejectDevice = expectEject && presence.IsPresent ? presence : null;
         var previousMode = GpuTelemetryControl.Mode;
         var telemetryMode = HybridAutoGpuPolicy.ResolveTelemetryMode(
             _workingMode,
             _isAcConnected,
             presence,
             previousMode,
-            _startupProtectionActive);
+            _startupProtectionActive, HybridAutoGpuPolicy.ObserveStableD0(
+                expectEject && presence.Reliable && presence.IsPresent ? presence.PowerState : DevicePowerState.Unknown,
+                Environment.TickCount64, ref _d0SinceMs));
         GpuTelemetryControl.SetMode(
             telemetryMode,
             DescribeTransition(presence, telemetryMode));
+        _observation = new(presence, _ejectDevice is not null, GpuTelemetryControl.Mode);
         State = telemetryMode switch
         {
             GpuTelemetryMode.IntegratedOnly =>
                 HybridAutoGpuState.IntegratedOnlyTelemetry,
-            GpuTelemetryMode.Quiescing =>
+            GpuTelemetryMode.Quiescing or GpuTelemetryMode.PoweredEject =>
                 HybridAutoGpuState.QuiescingDiscreteGpu,
             _ when HybridAutoGpuPolicy.ShouldDisconnectDiscreteGpu(
                 _workingMode,
@@ -302,6 +339,39 @@ internal sealed class HybridAutoGpuManager : IDisposable
         }
 
         return changed;
+    }
+
+    internal async Task ObserveSleepNotificationAsync(DiscreteGpuActivityState? driverState)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var device = _ejectDevice;
+            var driverOff = driverState == DiscreteGpuActivityState.Off && GpuTelemetryControl.Mode == GpuTelemetryMode.PoweredEject;
+            var asleep = device is { Reliable: true, IsPresent: true } &&
+                (driverOff || device.PowerState is DevicePowerState.D1 or DevicePowerState.D2 or DevicePowerState.D3);
+            var ready = asleep && device!.ActiveSiblings.Count == 0;
+            var delay = ready && !_wasReadyForEject ? 2000 : 15000;
+            _wasReadyForEject = ready;
+            if (!asleep || _disposed || _suspended || _startupProtectionActive || _reconcileDirection != true ||
+                !driverOff && _reconcileCancellation is not null ||
+                Environment.TickCount64 - Interlocked.Read(ref _lastLowPowerNotifyMs) < delay ||
+                Interlocked.CompareExchange(ref _lowPowerNotifyRunning, 1, 0) != 0) return;
+            Interlocked.Exchange(ref _lastLowPowerNotifyMs, Environment.TickCount64);
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    var latest = _ejectDevice;
+                    if (latest is not null && latest.MatchingDeviceIds.Count == 1 &&
+                        device!.MatchingDeviceIds.Contains(latest.MatchingDeviceIds[0], StringComparer.OrdinalIgnoreCase) &&
+                        (latest.PowerState == device.PowerState || latest.PowerState is DevicePowerState.D1 or DevicePowerState.D2 or DevicePowerState.D3))
+                        _notifier.TryNotify(true);
+                }
+                finally { Volatile.Write(ref _lowPowerNotifyRunning, 0); }
+            });
+        }
+        finally { _gate.Release(); }
     }
 
     private string DescribeTransition(
@@ -351,9 +421,13 @@ internal sealed class HybridAutoGpuManager : IDisposable
             return;
         }
 
-        if (_reconcileCancellation is not null)
+        // One bounded retry sequence per unresolved request. Polling the same
+        // PnP state after the fifth attempt must not start the sequence again.
+        if (_reconcileDirection == shouldDisconnect)
             return;
 
+        CancelReconcileLoop();
+        _reconcileDirection = shouldDisconnect;
         _reconcileCancellation = new CancellationTokenSource();
         var token = _reconcileCancellation.Token;
         _ = ReconcileAsync(shouldDisconnect, token);
@@ -363,13 +437,15 @@ internal sealed class HybridAutoGpuManager : IDisposable
         bool shouldDisconnect,
         CancellationToken token)
     {
+        var completedAttempts = false;
         try
         {
+            var siblingWait = 0;
             for (var attempt = 1;
-                 attempt <= MaximumNotifyAttempts;
+                 attempt <= (shouldDisconnect ? 14 : MaximumNotifyAttempts);
                  attempt++)
             {
-                await Task.Delay(NotifyRetryDelay, token).ConfigureAwait(false);
+                await Task.Delay(shouldDisconnect ? TimeSpan.FromMilliseconds(attempt <= 10 ? 2500 : 10000) : NotifyRetryDelay, token).ConfigureAwait(false);
 
                 bool? changed;
                 bool resolved;
@@ -386,7 +462,8 @@ internal sealed class HybridAutoGpuManager : IDisposable
                     if (!contextStillMatches || _suspended)
                         return;
 
-                    presence = _presenceDetector.Capture(force: true);
+                    presence = _presenceDetector.Capture(force: true, readEjectDiagnostics: shouldDisconnect);
+                    if (shouldDisconnect && attempt == 10) _startupProtectionActive = false;
                     changed = ApplyPresence(presence);
                     resolved = presence.Reliable &&
                         (shouldDisconnect
@@ -401,43 +478,16 @@ internal sealed class HybridAutoGpuManager : IDisposable
                 PublishPresenceChange(changed);
                 if (resolved)
                     return;
-                ToolkitLog.Info(
-                    $"Notifying Lenovo firmware of dGPU presence " +
-                    $"(attempt {attempt}/{MaximumNotifyAttempts}, " +
-                    $"present={presence.IsPresent}, reliable={presence.Reliable}).");
-                await Task.Run(
-                    () => _notifier.TryNotify(presence.IsPresent),
-                    token).ConfigureAwait(false);
-            }
-
-            if (shouldDisconnect)
-            {
-                bool? changed = null;
-                await _gate.WaitAsync(token).ConfigureAwait(false);
-                try
+                if (shouldDisconnect)
                 {
-                    var contextStillMatches =
-                        HybridAutoGpuPolicy.ShouldDisconnectDiscreteGpu(
-                            _workingMode,
-                            _isAcConnected);
-                    if (contextStillMatches &&
-                        !_suspended &&
-                        _startupProtectionActive)
-                    {
-                        _startupProtectionActive = false;
-                        var presence = _presenceDetector.Capture(force: true);
-                        changed = ApplyPresence(presence);
-                        ToolkitLog.Info(
-                            "Startup dGPU ejection retries completed without a PnP disconnect; NVIDIA monitoring remains stopped so it cannot prevent a later firmware removal.");
-                    }
+                    if (!HybridAutoGpuPolicy.ShouldNotifySleepingDevice(presence, ref siblingWait)) continue;
+                    Interlocked.Exchange(ref _lastLowPowerNotifyMs, Environment.TickCount64);
                 }
-                finally
-                {
-                    _gate.Release();
-                }
-
-                PublishPresenceChange(changed);
+                token.ThrowIfCancellationRequested();
+                ToolkitLog.Info($"Notifying Lenovo firmware: step={attempt}, present={presence.IsPresent}, power={presence.PowerState}.");
+                await Task.Run(() => _notifier.TryNotify(presence.IsPresent), token).ConfigureAwait(false);
             }
+            completedAttempts = true;
         }
         catch (OperationCanceledException)
         {
@@ -457,6 +507,7 @@ internal sealed class HybridAutoGpuManager : IDisposable
                 {
                     _reconcileCancellation.Dispose();
                     _reconcileCancellation = null;
+                    if (!completedAttempts) _reconcileDirection = null;
                 }
             }
             finally
@@ -486,6 +537,7 @@ internal sealed class HybridAutoGpuManager : IDisposable
 
     private void CancelReconcileLoop()
     {
+        _reconcileDirection = null;
         var cancellation = _reconcileCancellation;
         _reconcileCancellation = null;
         if (cancellation is null)
@@ -677,6 +729,7 @@ internal sealed class DiscreteGpuPresenceDetector
     private static readonly Guid DisplayClassGuid =
         new("4D36E968-E325-11CE-BFC1-08002BE10318");
     private readonly Func<DiscreteGpuHardwareIdentity?> _identityProvider;
+    private bool _lastReadEjectDiagnostics;
     private DateTimeOffset _lastCapture;
     private DiscreteGpuPresenceSnapshot _cached = new(false, false, []);
 
@@ -686,33 +739,19 @@ internal sealed class DiscreteGpuPresenceDetector
         _identityProvider = identityProvider;
     }
 
-    public DiscreteGpuPresenceSnapshot Capture(bool force = false)
+    public DiscreteGpuPresenceSnapshot Capture(bool force = false, bool readEjectDiagnostics = false)
     {
-        if (!force &&
+        if (!force && readEjectDiagnostics == _lastReadEjectDiagnostics &&
             DateTimeOffset.UtcNow - _lastCapture < TimeSpan.FromMilliseconds(500))
         {
             return _cached;
         }
 
         _lastCapture = DateTimeOffset.UtcNow;
+        _lastReadEjectDiagnostics = readEjectDiagnostics;
         try
         {
-            var devices = EnumeratePresentDisplayDevices();
-            var matches = new List<string>();
-            var identity = _identityProvider();
-            foreach (var device in devices)
-            {
-                if (identity is { IsEmpty: false } value
-                    ? value.Matches(device)
-                    : device.Contains(
-                        "VEN_10DE",
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    matches.Add(device);
-                }
-            }
-
-            _cached = new(true, matches.Count > 0, matches);
+            _cached = EnumeratePresentDisplayDevices(_identityProvider(), readEjectDiagnostics);
         }
         catch (Exception ex)
         {
@@ -752,7 +791,7 @@ internal sealed class DiscreteGpuPresenceDetector
         finally { Native.SetupDiDestroyDeviceInfoList(set); }
     }
 
-    private static IReadOnlyList<string> EnumeratePresentDisplayDevices()
+    private static DiscreteGpuPresenceSnapshot EnumeratePresentDisplayDevices(DiscreteGpuHardwareIdentity? identity, bool readEjectDiagnostics)
     {
         var classGuid = DisplayClassGuid;
         var handle = Native.SetupDiGetClassDevs(
@@ -770,6 +809,9 @@ internal sealed class DiscreteGpuPresenceDetector
         try
         {
             var result = new List<string>();
+            var power = DevicePowerState.Unknown;
+            var siblings = new List<string>();
+            var related = new List<string>();
             for (uint index = 0; ; index++)
             {
                 var data = new Native.SpDevInfoData
@@ -814,15 +856,71 @@ internal sealed class DiscreteGpuPresenceDetector
                 {
                     continue;
                 }
-                result.Add(instanceId.ToString());
+                var id = instanceId.ToString();
+                var matches = identity is { IsEmpty: false } expected ? expected.Matches(id) :
+                    id.Contains("VEN_10DE", StringComparison.OrdinalIgnoreCase);
+                if (!matches) continue;
+                result.Add(id);
+                // An individual adapter's D-state cannot describe multiple GPUs.
+                power = readEjectDiagnostics && result.Count == 1 ? ReadDevicePower(handle, ref data) : DevicePowerState.Unknown;
+                if (readEjectDiagnostics) CollectSiblings(data.DeviceInstance, siblings, related);
             }
 
-            return result;
+            return new(true, result.Count != 0, result, power) { ActiveSiblings = siblings, RelatedInstanceIds = related };
         }
         finally
         {
             Native.SetupDiDestroyDeviceInfoList(handle);
         }
+    }
+
+    private static void CollectSiblings(uint gpu, List<string> active, List<string> related)
+    {
+        if (Native.CM_Get_Parent(out var parent, gpu, 0) != 0 || Native.CM_Get_Child(out var node, parent, 0) != 0) return;
+        do
+        {
+            if (node == gpu) continue;
+            Inspect(node);
+            if (Native.CM_Get_Child(out var child, node, 0) == 0)
+                do { Inspect(child); } while (Native.CM_Get_Sibling(out child, child, 0) == 0);
+        } while (Native.CM_Get_Sibling(out node, node, 0) == 0);
+
+        void Inspect(uint device)
+        {
+            if (Native.CMGetDevNodeStatus(out var status, out _, device, 0) != 0 || (status & Native.DnHasProblem) != 0) return;
+            var id = new StringBuilder(256);
+            if (Native.CM_Get_Device_IDW(device, id, id.Capacity, 0) != 0) return;
+            related.Add(id.ToString());
+            var buf = new byte[56];
+            uint len = (uint)buf.Length;
+            // CM_DRP_DEVICE_POWER_DATA is one greater than SPDRP_DEVICE_POWER_DATA.
+            if (Native.CM_Get_DevNode_Registry_PropertyW(device, 0x1f, out var type, buf, ref len, 0) != 0 ||
+                type != 3 || len < 8 || BitConverter.ToInt32(buf, 4) != 1) return;
+            buf = new byte[1024];
+            len = (uint)buf.Length;
+            // CM_DRP_FRIENDLYNAME, then CM_DRP_DEVICEDESC.
+            foreach (uint property in new uint[] { 13, 1 })
+            {
+                len = (uint)buf.Length;
+                if (Native.CM_Get_DevNode_Registry_PropertyW(device, property, out type, buf, ref len, 0) == 0 && type == 1 && len > 2)
+                {
+                    active.Add(Encoding.Unicode.GetString(buf, 0, (int)len).TrimEnd('\0'));
+                    return;
+                }
+            }
+            active.Add(id.ToString());
+        }
+    }
+
+    private static DevicePowerState ReadDevicePower(IntPtr set, ref Native.SpDevInfoData device)
+    {
+        const uint spdrpDevicePowerData = 0x1E;
+        var buffer = new byte[56]; // CM_POWER_DATA, including PD_MostRecentPowerState after PD_Size.
+        if (!Native.SetupDiGetDeviceRegistryPropertyW(set, ref device, spdrpDevicePowerData, out var type,
+                buffer, (uint)buffer.Length, out var size) || type != 3 || size < 8 || size > buffer.Length ||
+            BitConverter.ToUInt32(buffer, 0) < 8) return DevicePowerState.Unknown;
+        var value = BitConverter.ToInt32(buffer, 4);
+        return value is >= 1 and <= 4 ? (DevicePowerState)value : DevicePowerState.Unknown;
     }
 
     private static class Native
@@ -831,6 +929,10 @@ internal sealed class DiscreteGpuPresenceDetector
         public const uint DigcfPresent = 0x00000002;
         public const int ErrorNoMoreItems = 259;
         public const uint DnHasProblem = 0x00000400;
+
+        [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern bool SetupDiGetDeviceRegistryPropertyW(IntPtr set, ref SpDevInfoData device,
+            uint property, out uint type, [Out] byte[] buffer, uint size, out uint required);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct PropertyChange { public uint HeaderSize, Function, StateChange, Scope, HardwareProfile; }
@@ -897,6 +999,14 @@ internal sealed class DiscreteGpuPresenceDetector
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SetupDiDestroyDeviceInfoList(
             IntPtr deviceInfoSet);
+
+        [DllImport("cfgmgr32.dll")] public static extern uint CM_Get_Parent(out uint parent, uint device, uint flags);
+        [DllImport("cfgmgr32.dll")] public static extern uint CM_Get_Child(out uint child, uint device, uint flags);
+        [DllImport("cfgmgr32.dll")] public static extern uint CM_Get_Sibling(out uint sibling, uint device, uint flags);
+        [DllImport("cfgmgr32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+        public static extern uint CM_Get_Device_IDW(uint device, StringBuilder id, int capacity, uint flags);
+        [DllImport("cfgmgr32.dll", ExactSpelling = true)]
+        public static extern uint CM_Get_DevNode_Registry_PropertyW(uint device, uint property, out uint type, [Out] byte[] buffer, ref uint length, uint flags);
 
         [DllImport("cfgmgr32.dll", EntryPoint = "CM_Get_DevNode_Status")]
         public static extern uint CMGetDevNodeStatus(

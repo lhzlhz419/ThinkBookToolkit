@@ -52,6 +52,7 @@ internal sealed record ToolkitRuntimeSnapshot(
     string? Error)
 {
     public string PendingGpuModeSource { get; init; } = string.Empty;
+    internal bool EjectPending { get; init; }
     internal bool ShowDiscreteGpuControls =>
         Temperatures?.DiscreteGpuState != DiscreteGpuActivityState.NotPresent ||
         SupportedGpuModes.Count != 0 || GpuMode.HasValue ||
@@ -262,6 +263,8 @@ internal sealed class ToolkitRuntimeService : IDisposable
     private bool _nvApiGpuWasActive;
     private int _nvApiReadFailed;
     private readonly NvPcfDriverDetector _nvPcfDriver = new();
+    internal GpuWakeDiagnostics WakeDiagnostics { get; } = new();
+    internal DiscreteGpuPresenceSnapshot? EjectDevice => _hybridAutoGpu.EjectDevice;
     private readonly DiscreteGpuPresenceDetector _gpuPresence = new(() => null);
     private bool _gpuRestartBusy;
 
@@ -274,10 +277,11 @@ internal sealed class ToolkitRuntimeService : IDisposable
                     Detail = "重新检测到 NVIDIA 独立显卡，NVAPI 控制组件可用。" }
                 : item));
 
-    private async Task<TemperatureSnapshot?> RefreshConnectedGpuAsync(TemperatureSnapshot? temperatures)
+    private TemperatureSnapshot? RefreshConnectedGpu(TemperatureSnapshot? temperatures, GpuPresenceObservation observation)
     {
-        var presence = await Task.Run(() => _gpuPresence.Capture());
-        if (presence.Reliable && presence.IsPresent && Report is { } report &&
+        var presence = observation.Presence;
+        if (presence.Reliable && presence.IsPresent && presence.MatchingDeviceIds.Any(id =>
+                id.Contains("VEN_10DE", StringComparison.OrdinalIgnoreCase)) && Report is { } report &&
             (!report.IsAvailable(FeatureIds.DiscreteGpuManagement) ||
              !report.IsAvailable(FeatureIds.GpuOverclock)))
         {
@@ -289,10 +293,27 @@ internal sealed class ToolkitRuntimeService : IDisposable
                 AvailabilityChanged?.Invoke(this, EventArgs.Empty);
             }
         }
-        if (presence.Reliable && !presence.IsPresent)
-            return (temperatures ?? new TemperatureSnapshot(null, null, null, null, null, "", "", ""))
-                with { DiscreteGpuState = DiscreteGpuActivityState.NotPresent, GpuPerformanceState = "" };
-        return temperatures;
+        return WithDevicePowerStatus(temperatures, presence, observation.Mode, observation.EjectPending);
+    }
+
+    internal static TemperatureSnapshot? WithDevicePowerStatus(TemperatureSnapshot? snapshot,
+        DiscreteGpuPresenceSnapshot presence, GpuTelemetryMode mode, bool ejectPending)
+    {
+        if (!ejectPending && !(presence.Reliable && !presence.IsPresent)) return snapshot;
+        var passive = mode is GpuTelemetryMode.Paused or GpuTelemetryMode.IntegratedOnly;
+        if (!passive && (!presence.Reliable || presence.IsPresent &&
+            snapshot?.DiscreteGpuState is DiscreteGpuActivityState.Active or DiscreteGpuActivityState.Inactive or DiscreteGpuActivityState.Off))
+            return snapshot;
+
+        var state = !presence.Reliable ? DiscreteGpuActivityState.Unknown :
+            !presence.IsPresent ? DiscreteGpuActivityState.NotPresent : presence.PowerState switch
+            {
+                DevicePowerState.D0 => DiscreteGpuActivityState.PoweredOn,
+                DevicePowerState.D1 or DevicePowerState.D2 or DevicePowerState.D3 => DiscreteGpuActivityState.LowPower,
+                _ => DiscreteGpuActivityState.Present
+            };
+        return (snapshot ?? new TemperatureSnapshot(null, null, null, null, null, "", "", ""))
+            with { DiscreteGpuState = state, GpuPerformanceState = string.Empty, GpuBlockers = null };
     }
 
     internal static bool CanProbeNvApiPower(TemperatureSnapshot? temperatures) =>
@@ -1310,6 +1331,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
         ExitRequested = true;
         _pollTimer.Stop();
         _powerSettingsLockTimer.Stop();
+        WakeDiagnostics.Reset();
         _hybridAutoGpu.Suspend();
         ToolkitLog.Info(
             $"Windows session is ending ({reason}); stopping background controls.");
@@ -2043,13 +2065,17 @@ internal sealed class ToolkitRuntimeService : IDisposable
         Settings.PowerSettingsLockTarget = modeLock?.Target;
     }
 
-    public Task<GpuWorkerCommandResponse>
-        QueryDiscreteGpuApplicationsAsync() =>
-        Task.Run(() => _fanRuntime is not null
+    public Task<GpuWorkerCommandResponse> QueryDiscreteGpuApplicationsAsync() =>
+        Task.Run(() =>
+        {
+            if (GpuTelemetryControl.Mode is GpuTelemetryMode.Paused or GpuTelemetryMode.IntegratedOnly)
+                return GpuWorkerCommandResponse.Failure(L("NVIDIA 查询已暂停以便独显休眠。", "NVIDIA polling is paused to allow the GPU to sleep."));
+            return _fanRuntime is not null
             ? _fanRuntime.RuntimeQueryDiscreteGpuApplications()
             : _temperatureReader?.QueryDiscreteGpuApplications() ??
               GpuWorkerCommandResponse.Failure(
-                  L("独立显卡监控不可用。", "Discrete GPU monitoring is unavailable.")));
+                  L("独立显卡监控不可用。", "Discrete GPU monitoring is unavailable."));
+        });
 
     public async Task<GpuWorkerCommandResponse>
         KillDiscreteGpuApplicationsAsync()
@@ -2067,8 +2093,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
     public async Task<string?> RestartDiscreteGpuAsync()
     {
         if (_gpuRestartBusy || !DiscreteGpuStatusFormatter.IsRestartMode(Snapshot.GpuMode) ||
-            Snapshot.Temperatures?.DiscreteGpuState is not
-                (DiscreteGpuActivityState.Active or DiscreteGpuActivityState.Inactive))
+            !DiscreteGpuStatusFormatter.CanRestart(Snapshot.Temperatures?.DiscreteGpuState))
             return L("当前状态无法重启独立显卡。", "The discrete GPU cannot be restarted in its current state.");
         _gpuRestartBusy = true;
         _powerSettingsLockTimer.Stop();
@@ -2606,7 +2631,9 @@ internal sealed class ToolkitRuntimeService : IDisposable
             if (temperatures is null && _temperatureReader is not null)
                 temperatures = await ReadTemperatureSnapshotAsync();
             InitializeHybridCoreDisplayDefaults(temperatures);
-            temperatures = await RefreshConnectedGpuAsync(temperatures);
+            var gpuObservation = _hybridAutoGpu.Observation;
+            temperatures = RefreshConnectedGpu(temperatures, gpuObservation);
+            WakeDiagnostics.Observe(gpuObservation.EjectPending ? gpuObservation.Presence : null, temperatures);
             await UpdateNvApiAvailabilityAsync(temperatures);
             if (Settings.GpuOverclock.Enabled &&
                 GpuTelemetryControl.Mode == GpuTelemetryMode.Full &&
@@ -2664,24 +2691,9 @@ internal sealed class ToolkitRuntimeService : IDisposable
                 _legacyGpuModeOverride ?? performance?.GpuMode;
             IReadOnlyList<GpuWorkingMode> gpuModes =
                 _cachedGpuMode?.SupportedModes ?? [];
-            if (Report?.IsAvailable(FeatureIds.GpuMode) == true &&
-                !_legacyGpuModeOverride.HasValue)
-            {
-                if (_cachedGpuMode is null ||
-                    now - _lastGpuRefresh >= TimeSpan.FromSeconds(5))
-                {
-                    _cachedGpuMode = await Task.Run(GpuModeController.ReadState);
-                    _lastGpuRefresh = now;
-                }
-                var gpu = _cachedGpuMode!;
+            if (Report?.IsAvailable(FeatureIds.GpuMode) == true && !_legacyGpuModeOverride.HasValue && _cachedGpuMode is { } gpu)
                 gpuMode = gpu.CurrentMode;
-                gpuModes = gpu.SupportedModes;
-            }
-
-            if (battery is not null)
-                await _hybridAutoGpu.UpdateAsync(gpuMode, battery.IsAcConnected);
-            else
-                await _hybridAutoGpu.ObserveAsync();
+            await _hybridAutoGpu.ObserveSleepNotificationAsync(temperatures?.DiscreteGpuState);
             await ReconcileLegacyLiveGpuModeAsync();
             gpuMode = _legacyGpuModeOverride ?? gpuMode;
 
@@ -2722,6 +2734,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
                 DateTimeOffset.Now,
                 null)
             {
+                EjectPending = gpuObservation.EjectPending && temperatures?.DiscreteGpuState != DiscreteGpuActivityState.NotPresent,
                 PendingGpuModeSource = Settings.PendingGpuModeSource,
                 ResumeControlAfterFullSpeed = performance?.ResumeControlAfterFullSpeed == true,
                 QuietPerformance = Snapshot.QuietPerformance,
@@ -5025,7 +5038,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
         bool forceGpuModeRefresh)
     {
         GpuWorkingMode? mode =
-            _legacyGpuModeOverride ?? _cachedGpuMode?.CurrentMode;
+            _legacyGpuModeOverride ?? _cachedGpuMode?.CurrentMode ?? _fanRuntime?.RuntimeSnapshot().GpuMode;
         var now = DateTimeOffset.UtcNow;
         if (Report?.IsAvailable(FeatureIds.GpuMode) == true &&
             !_legacyGpuModeOverride.HasValue &&
@@ -5073,6 +5086,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
                 ? Snapshot.PerformanceMode : Snapshot.QuietPerformance.Selection(_lastConfirmedItsMode));
             ToolkitLog.Info(
                 "Windows suspend event received; pausing GPU telemetry.");
+            WakeDiagnostics.Reset();
             _hybridAutoGpu.Suspend();
             return;
         }
@@ -5530,6 +5544,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
         _fnKeyNotificationDark = null;
         _temperatureReader?.Dispose();
         NvPcfPowerController.Shutdown();
+        WakeDiagnostics.Reset();
         _hybridAutoGpu.Dispose();
         try { _fanRuntime?.Close(); } catch { }
         _fanRuntime = null;

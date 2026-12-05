@@ -34,10 +34,11 @@ internal sealed record GpuMonitorSnapshot(
     string CoreTemperatureSensor,
     string MemoryTemperatureSensor,
     DiscreteGpuActivityState DiscreteGpuState,
-    string PerformanceState);
+    string PerformanceState, GpuSleepBlockers? Blockers = null);
 
 internal static class GpuMonitorWorker
 {
+    internal const string ReadPoweredEjectCommand = "READ_POWERED_EJECT";
     internal const string ReadCommand = "READ";
     internal const string ReadQuiescingCommand = "READ_QUIESCING";
     internal const string ReadNonNvidiaCommand = "READ_NON_NVIDIA";
@@ -155,7 +156,8 @@ internal static class GpuMonitorWorker
                     command,
                     ReadNonNvidiaFallbackCommand,
                     StringComparison.OrdinalIgnoreCase);
-                var quiescing = string.Equals(
+                var poweredEject = command == ReadPoweredEjectCommand;
+                var quiescing = poweredEject || string.Equals(
                     command,
                     ReadQuiescingCommand,
                     StringComparison.OrdinalIgnoreCase);
@@ -189,7 +191,7 @@ internal static class GpuMonitorWorker
                 {
                     stateReader ??= new GuardianNvidiaStateReader(log);
                     var activity = stateReader.Read(
-                        includeDisplayActivity: !quiescing);
+                        includeDisplayActivity: poweredEject || !quiescing);
                     var canReadNvidiaTelemetry =
                         activity.State == DiscreteGpuActivityState.Active ||
                         !quiescing &&
@@ -209,10 +211,14 @@ internal static class GpuMonitorWorker
                     }
                     else
                     {
-                        // Return the final inactive/off state without another
-                        // NVIDIA LHM update. The parent immediately ends this
-                        // worker after receiving it, which also releases the
-                        // NVAPI handle before firmware performs PnP removal.
+                        // When Windows still reports D0, retain only the state
+                        // reader. Idle adapters must not keep LHM sensors open.
+                        if (poweredEject && computer is not null)
+                        {
+                            CloseComputer(computer);
+                            computer = null;
+                            privateTelemetry = null;
+                        }
                         snapshot = StateOnlySnapshot(activity);
                     }
                 }
@@ -381,7 +387,7 @@ internal static class GpuMonitorWorker
             coreTemperature.Name,
             memoryTemperature.Name,
             activity.State,
-            activity.PerformanceState);
+            activity.PerformanceState, activity.Blockers);
     }
 
     private static GpuMonitorSnapshot StateOnlySnapshot(
@@ -400,7 +406,7 @@ internal static class GpuMonitorWorker
             "not found",
             "not found",
             activity.State,
-            activity.PerformanceState);
+            activity.PerformanceState, activity.Blockers);
 
     private static void CollectSensors(
         IHardware hardware,
@@ -540,7 +546,7 @@ internal static class GpuMonitorWorker
 internal sealed record NvidiaActivitySnapshot(
     string Name,
     DiscreteGpuActivityState State,
-    string PerformanceState)
+    string PerformanceState, GpuSleepBlockers? Blockers = null)
 {
     public static NvidiaActivitySnapshot Off { get; } =
         new(string.Empty, DiscreteGpuActivityState.Off, string.Empty);
@@ -603,10 +609,14 @@ internal sealed class GuardianNvidiaStateReader : IDisposable
             if (string.IsNullOrWhiteSpace(_gpuName))
                 _gpuName = _gpu.FullName ?? string.Empty;
             var name = _gpuName;
+            GpuSleepBlockers? blockers = null;
             // RTD3/GC6 is powered off, not simply an idle GPU with no apps.
             try
             {
-                if (_gpu.GetCoprocInfo().PowerState is CoprocPowerState.Gc6 or CoprocPowerState.GcOff)
+                var info = _gpu.GetCoprocInfo();
+                blockers = new(info.NotEnterGCOFFReason, info.NotEnterGC6Reason, info.IsPipelineActive,
+                    info.IsGc6Enabled || info.IsRtd3Enabled || info.GcOffVersion != 0);
+                if (info.PowerState is CoprocPowerState.Gc6 or CoprocPowerState.GcOff)
                     return new(name, DiscreteGpuActivityState.Off, string.Empty);
             }
             catch (NVIDIAApiException ex) when (!MeansPoweredOff(ex))
@@ -629,14 +639,17 @@ internal sealed class GuardianNvidiaStateReader : IDisposable
                 !ExcludedApplications.Contains(
                     application.ProcessName,
                     StringComparer.OrdinalIgnoreCase));
-            if (!active && includeDisplayActivity)
-                active = HasConnectedDisplay(_gpu);
+            if (!active && includeDisplayActivity && HasConnectedDisplay(_gpu))
+            {
+                active = true;
+                blockers = (blockers ?? new GpuSleepBlockers(0, 0, false, null)) with { DrivesDisplay = true };
+            }
             return new NvidiaActivitySnapshot(
                 name,
                 active
                     ? DiscreteGpuActivityState.Active
                     : DiscreteGpuActivityState.Inactive,
-                performanceState);
+                performanceState, blockers);
         }
         catch (NVIDIAApiException ex) when (MeansPoweredOff(ex))
         {
@@ -667,7 +680,7 @@ internal sealed class GuardianNvidiaStateReader : IDisposable
         }
     }
 
-    public GpuWorkerCommandResponse QueryApplications()
+    public GpuWorkerCommandResponse QueryApplications(bool includeSystemClients = true)
     {
         try
         {
@@ -679,11 +692,11 @@ internal sealed class GuardianNvidiaStateReader : IDisposable
             var applications = new List<DiscreteGpuApplication>();
             foreach (var application in GPUApi.QueryActiveApps(_gpu.Handle))
             {
-                if (application.ProcessId == Environment.ProcessId ||
+                if (application.ProcessId == Environment.ProcessId || !includeSystemClients && (
                     ExcludedApplications.Contains(
                         application.ProcessName,
                         StringComparer.OrdinalIgnoreCase) ||
-                    IsToolkitProcessName(application.ProcessName))
+                    IsToolkitProcessName(application.ProcessName)))
                 {
                     continue;
                 }
@@ -729,7 +742,7 @@ internal sealed class GuardianNvidiaStateReader : IDisposable
 
     public GpuWorkerCommandResponse KillApplications()
     {
-        var query = QueryApplications();
+        var query = QueryApplications(includeSystemClients: false);
         if (!query.Success)
             return query;
 

@@ -207,6 +207,9 @@ internal static class GpuOverclockPolicy
 
 internal static class DiscreteGpuStatusFormatter
 {
+    public static bool CanRestart(DiscreteGpuActivityState? state) =>
+        state is DiscreteGpuActivityState.Active or DiscreteGpuActivityState.Inactive or DiscreteGpuActivityState.PoweredOn;
+
     public static bool IsRestartMode(GpuWorkingMode? mode) =>
         mode is GpuWorkingMode.Hybrid or GpuWorkingMode.IntegratedOnly or
             GpuWorkingMode.HybridAuto;
@@ -214,8 +217,9 @@ internal static class DiscreteGpuStatusFormatter
     public static string Format(
         DiscreteGpuActivityState state,
         string? performanceState,
-        bool isChinese)
+        bool isChinese, bool ejectPending = false)
     {
+        if (ejectPending) return isChinese ? "尝试弹出" : "Attempting to eject";
         var text = state switch
         {
             DiscreteGpuActivityState.Active =>
@@ -224,6 +228,9 @@ internal static class DiscreteGpuStatusFormatter
                 isChinese ? "不活跃" : "Inactive",
             DiscreteGpuActivityState.Off => isChinese ? "关闭" : "Off",
             DiscreteGpuActivityState.NotPresent => isChinese ? "无" : "None",
+            DiscreteGpuActivityState.PoweredOn => isChinese ? "已上电 · D0" : "Powered on · D0",
+            DiscreteGpuActivityState.LowPower => isChinese ? "低功耗" : "Low power",
+            DiscreteGpuActivityState.Present => isChinese ? "已连接" : "Connected",
             _ => "--"
         };
         return (state is DiscreteGpuActivityState.Active or

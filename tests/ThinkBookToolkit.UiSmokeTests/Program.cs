@@ -777,9 +777,21 @@ internal static class Program
         });
         Assert(gpuStatusRow.Visibility == Visibility.Visible &&
                ContainsText(gpuStatusRow, "关闭") &&
-               gpuOverclockRow.Visibility == Visibility.Collapsed,
-            "Powered-off dGPU status must stay visible while overclock controls are hidden.");
+               gpuOverclockRow.Visibility == Visibility.Visible && !GetPrivateField<Button>(performance, "_gpuOverclockSettings").IsEnabled,
+            "A powered-off GPU must keep the overclock row in place with editing disabled.");
         var restartGpu = GetPrivateField<Button>(performance, "_restartDiscreteGpu");
+        foreach (var state in new[] { DiscreteGpuActivityState.Active, DiscreteGpuActivityState.PoweredOn,
+                     DiscreteGpuActivityState.LowPower, DiscreteGpuActivityState.Inactive })
+        {
+            runtime.SetSnapshotForTesting(runtime.Snapshot with { EjectPending = true, Temperatures = originalGpuTemperatures with
+                { DiscreteGpuState = state, GpuPerformanceState = state == DiscreteGpuActivityState.Active ? "P0" : "" } });
+            Assert(GetPrivateField<TextBlock>(performance, "_discreteGpuStatus").Text == "尝试弹出" &&
+                   viewGpuApplications.Visibility == Visibility.Visible && killGpuApplications.Visibility == Visibility.Visible &&
+                   killGpuApplications.IsEnabled == (state == DiscreteGpuActivityState.Active) &&
+                   gpuOverclockRow.Visibility == Visibility.Visible && !GetPrivateField<Button>(performance, "_gpuOverclockSettings").IsEnabled,
+                "Eject telemetry updates must not replace the status label, shift the controls, or enable overclock edits.");
+        }
+        runtime.SetSnapshotForTesting(runtime.Snapshot with { EjectPending = false });
         foreach (var gpuMode in Enum.GetValues<GpuWorkingMode>())
         {
             runtime.SetSnapshotForTesting(runtime.Snapshot with
@@ -2577,7 +2589,27 @@ internal static class Program
             [@"PCI\VEN_10DE&DEV_2D59"]);
         var absent = new DiscreteGpuPresenceSnapshot(true, false, []);
         var unreliable = new DiscreteGpuPresenceSnapshot(false, true, []);
-
+        var powered = present with { PowerState = DevicePowerState.D0 };
+        var sleeping = present with { PowerState = DevicePowerState.D3 };
+        GpuEjectTests.Run(sleeping);
+        var stale = new TemperatureSnapshot(null, null, null, null, null, "", "", "") {
+            DiscreteGpuState = DiscreteGpuActivityState.Active, GpuPerformanceState = "P0" };
+        Assert(ToolkitRuntimeService.WithDevicePowerStatus(null, powered, GpuTelemetryMode.Paused, true)?.DiscreteGpuState == DiscreteGpuActivityState.PoweredOn &&
+               ToolkitRuntimeService.WithDevicePowerStatus(stale, sleeping, GpuTelemetryMode.Paused, true) is {
+                   DiscreteGpuState: DiscreteGpuActivityState.LowPower, GpuPerformanceState: "" } &&
+               ToolkitRuntimeService.WithDevicePowerStatus(stale, unreliable, GpuTelemetryMode.Paused, true)?.DiscreteGpuState == DiscreteGpuActivityState.Unknown &&
+               ToolkitRuntimeService.WithDevicePowerStatus(stale, present, GpuTelemetryMode.Paused, true)?.DiscreteGpuState == DiscreteGpuActivityState.Present &&
+               ToolkitRuntimeService.WithDevicePowerStatus(stale, absent, GpuTelemetryMode.Full, false)?.DiscreteGpuState == DiscreteGpuActivityState.NotPresent &&
+               ToolkitRuntimeService.WithDevicePowerStatus(stale, powered, GpuTelemetryMode.Full, false) == stale,
+            "Passive GPU state must distinguish connected, powered, sleeping and absent without recycling stale NVAPI readings.");
+        Assert(HybridAutoGpuPolicy.ResolveTelemetryMode(GpuWorkingMode.IntegratedOnly, true, powered,
+                   GpuTelemetryMode.Paused, startupProtectionActive: true) == GpuTelemetryMode.Paused &&
+               HybridAutoGpuPolicy.ResolveTelemetryMode(GpuWorkingMode.IntegratedOnly, true, powered,
+                   GpuTelemetryMode.Paused) == GpuTelemetryMode.PoweredEject &&
+               HybridAutoGpuPolicy.ResolveTelemetryMode(GpuWorkingMode.IntegratedOnly, true, sleeping,
+                   GpuTelemetryMode.PoweredEject) == GpuTelemetryMode.Paused &&
+               !HybridAutoGpuPolicy.ShouldEnterSilentEjectWindow(GpuTelemetryMode.PoweredEject, DiscreteGpuActivityState.Inactive),
+            "D0 should keep status queries available after protection; low-power adapters must remain silent.");
         Assert(HybridAutoGpuPolicy.ResolveTelemetryMode(
                    GpuWorkingMode.HybridAuto,
                    false,

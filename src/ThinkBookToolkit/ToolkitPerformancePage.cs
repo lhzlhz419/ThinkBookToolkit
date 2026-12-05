@@ -1574,8 +1574,8 @@ internal sealed class ToolkitPerformancePage : ToolkitPageBase,
                 FontSize);
             window.ShowDialog();
         };
-        _viewGpuApplications.Click += async (_, _) =>
-            await ShowGpuApplicationsAsync();
+        _viewGpuApplications.Click += (_, _) =>
+            ShowGpuApplications();
         _killGpuApplications.Click += async (_, _) =>
             await KillGpuApplicationsAsync();
         _restartDiscreteGpu.Click += async (_, _) =>
@@ -1811,28 +1811,14 @@ internal sealed class ToolkitPerformancePage : ToolkitPageBase,
             await LoadPowerAsync();
     }
 
-    private async Task ShowGpuApplicationsAsync()
+    private void ShowGpuApplications()
     {
         _viewGpuApplications.IsEnabled = false;
         _killGpuApplications.IsEnabled = false;
         try
         {
-            var result = await Runtime.QueryDiscreteGpuApplicationsAsync();
-            if (!result.Success)
-            {
-                _modeStatus.Text = L(
-                    "无法读取独显占用应用：",
-                    "Could not read applications using the discrete GPU: ") +
-                    result.Error;
-                return;
-            }
-            var window = new GpuApplicationsWindow(
-                Window.GetWindow(this),
-                result.Applications,
-                Runtime.IsChinese,
-                Runtime.IsDark,
-                FontFamily,
-                FontSize);
+            var window = new GpuApplicationsWindow(Window.GetWindow(this), [], Runtime.IsChinese,
+                Runtime.IsDark, FontFamily, FontSize, Runtime);
             window.ShowDialog();
             _modeStatus.Text = string.Empty;
         }
@@ -2533,33 +2519,33 @@ internal sealed class ToolkitPerformancePage : ToolkitPageBase,
         _pendingRestartText.Text = PendingGpuModeText(snapshot);
         var gpuState = snapshot.Temperatures?.DiscreteGpuState ??
                        DiscreteGpuActivityState.Unknown;
-        var gpuClosed = gpuState is DiscreteGpuActivityState.Off or DiscreteGpuActivityState.NotPresent;
+        var canEditOverclock = !snapshot.EjectPending && gpuState is DiscreteGpuActivityState.Active or DiscreteGpuActivityState.Inactive;
         var gpuActive = gpuState == DiscreteGpuActivityState.Active;
         _discreteGpuStatus.Text = DiscreteGpuStatusFormatter.Format(
             gpuState,
             snapshot.Temperatures?.GpuPerformanceState,
-            Runtime.IsChinese);
+            Runtime.IsChinese, snapshot.EjectPending);
         _discreteGpuStatusRow.Visibility = gpuState == DiscreteGpuActivityState.NotPresent
             ? Visibility.Collapsed : Visibility.Visible;
         _restartDiscreteGpu.Visibility = DiscreteGpuStatusFormatter.IsRestartMode(snapshot.GpuMode)
             ? Visibility.Visible : Visibility.Collapsed;
-        _restartDiscreteGpu.IsEnabled = !_restartingDiscreteGpu &&
-            gpuState is DiscreteGpuActivityState.Active or DiscreteGpuActivityState.Inactive;
-        _gpuOverclockRow.Visibility = gpuClosed
+        _restartDiscreteGpu.IsEnabled = !_restartingDiscreteGpu && DiscreteGpuStatusFormatter.CanRestart(gpuState);
+        _gpuOverclockRow.Visibility = gpuState == DiscreteGpuActivityState.NotPresent
             ? Visibility.Collapsed
             : Visibility.Visible;
-        _viewGpuApplications.Visibility = gpuActive
+        var canQueryClients = snapshot.EjectPending || gpuActive || gpuState == DiscreteGpuActivityState.PoweredOn;
+        _viewGpuApplications.Visibility = canQueryClients
             ? Visibility.Visible
             : Visibility.Collapsed;
-        _killGpuApplications.Visibility = gpuActive
+        _killGpuApplications.Visibility = gpuActive || snapshot.EjectPending
             ? Visibility.Visible
             : Visibility.Collapsed;
-        _viewGpuApplications.IsEnabled = gpuActive;
+        _viewGpuApplications.IsEnabled = canQueryClients;
         _killGpuApplications.IsEnabled = gpuActive;
-        _gpuOverclockSettings.IsEnabled = !gpuClosed;
+        _gpuOverclockSettings.IsEnabled = canEditOverclock;
         _gpuOverclockEnabled.IsChecked =
             Runtime.Settings.GpuOverclock.Enabled;
-        _gpuOverclockEnabled.IsEnabled = !gpuClosed;
+        _gpuOverclockEnabled.IsEnabled = canEditOverclock;
         _performanceModeOrderSettings.Visibility =
             Runtime.Settings.TakeOverFnKeys
                 ? Visibility.Visible
