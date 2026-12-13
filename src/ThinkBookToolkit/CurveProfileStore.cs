@@ -17,8 +17,6 @@ public static class CurveProfileStore
     public const int DefaultMaximumFanRpm = 5500;
     public const int AbsoluteMinimumFanRpm = 0;
     public const int AbsoluteMaximumFanRpm = 10000;
-    internal static int DeviceMaximumFanRpm =>
-        XiaoXinQlcn.IsCurrent ? XiaoXinQlcn.MaximumRpm : AbsoluteMaximumFanRpm;
 
     public static FanRpmLimits DefaultFanRpmLimitsForCurrentDevice() =>
         DefaultFanRpmLimitsForModel(DeviceModelDetector.CurrentIdentity.Model, XiaoXinQlcn.IsCurrent);
@@ -27,7 +25,7 @@ public static class CurveProfileStore
     {
         var maximum = DefaultMaximumFanRpm;
         if (isQlcn)
-            maximum = XiaoXinQlcn.MaximumRpm;
+            maximum = XiaoXinQlcn.DefaultMaximumRpm;
         else if (DeviceModelDetector.ModelMatches(model, DeviceModelDetector.ThinkBook14G6PlusImh))
             maximum = 6400;
         return new FanRpmLimits { Fan1MaximumRpm = maximum, Fan2MaximumRpm = maximum };
@@ -1341,7 +1339,7 @@ public static class CurveProfileStore
         Math.Clamp(
             SnapRpm(value),
             AbsoluteMinimumFanRpm,
-            DeviceMaximumFanRpm - 100);
+            AbsoluteMaximumFanRpm - 100);
 
     private static int NormalizeMaximum(int minimum, int maximum)
     {
@@ -1349,11 +1347,11 @@ public static class CurveProfileStore
         var normalizedMaximum = Math.Clamp(
             SnapRpm(maximum),
             AbsoluteMinimumFanRpm + 100,
-            DeviceMaximumFanRpm);
+            AbsoluteMaximumFanRpm);
         return normalizedMaximum > normalizedMinimum
             ? normalizedMaximum
             : Math.Min(
-                DeviceMaximumFanRpm,
+                AbsoluteMaximumFanRpm,
                 normalizedMinimum + 100);
     }
 

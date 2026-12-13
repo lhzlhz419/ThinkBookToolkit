@@ -64,8 +64,8 @@ internal sealed class FanRpmLimitsWindow : Window
         root.Children.Add(new TextBlock
         {
             Text = XiaoXinQlcn.IsCurrent
-                ? T($"两个风扇的最高目标转速均为 {XiaoXinQlcn.MaximumRpm} RPM。可按 100 RPM 步进调整范围，下限可设为 0。",
-                    $"Both fans support targets up to {XiaoXinQlcn.MaximumRpm} RPM. Adjust the limits in 100 RPM steps. The minimum can be 0.")
+                ? T($"两个风扇的默认上限均为 {XiaoXinQlcn.DefaultMaximumRpm} RPM。可按 100 RPM 步进分别调整，风扇拉满时使用各自设置的上限。",
+                    $"Both fans default to {XiaoXinQlcn.DefaultMaximumRpm} RPM. Adjust each limit in 100 RPM steps. Full speed uses each fan's configured maximum.")
                 : T(
                     "未自定义时优先采用设备报告的范围；读取失败则使用 1500–5500 RPM。这里设置的是 Toolkit 允许使用的目标范围，下限可按 100 RPM 步进设为 0。",
                     "Until customized, Toolkit prefers the range reported by the device and falls back to 1500–5500 RPM. These values define Toolkit's allowed target range; the minimum may be set to 0 in 100-RPM increments."),
@@ -229,8 +229,8 @@ internal sealed class FanRpmLimitsWindow : Window
               !TryRead(_fan2Maximum, out _))))
         {
             _validation.Text = T(
-                $"请输入 0–{CurveProfileStore.DeviceMaximumFanRpm} 之间、以 100 RPM 为步进的整数。",
-                $"Enter integers from 0 to {CurveProfileStore.DeviceMaximumFanRpm} in 100-RPM increments.");
+                "请输入 0–10000 之间、以 100 RPM 为步进的整数。",
+                "Enter integers from 0 to 10000 in 100-RPM increments.");
             return;
         }
         var fan2Minimum = _hasSecondFan
@@ -263,8 +263,8 @@ internal sealed class FanRpmLimitsWindow : Window
             NumberStyles.Integer,
             CultureInfo.InvariantCulture,
             out value) &&
-        value >= CurveProfileStore.AbsoluteMinimumFanRpm &&
-        value <= CurveProfileStore.DeviceMaximumFanRpm &&
+        value is >= CurveProfileStore.AbsoluteMinimumFanRpm
+            and <= CurveProfileStore.AbsoluteMaximumFanRpm &&
         value % 100 == 0;
 
     private string ZeroRpmDescription(FanBackendControlSemantics semantics)

@@ -13,9 +13,10 @@ public class FakeFanBackend : IFanBackend, IFanBackendCapabilityProbe
     public bool SupportsDisableControlOnSleep => true;
     public TimeSpan MinimumReadInterval => TimeSpan.FromMilliseconds(100);
     public TimeSpan MinimumWriteInterval => TimeSpan.FromMilliseconds(200);
+    public FanFullSpeedControlMechanism FullSpeedMechanism { get; set; } = FanFullSpeedControlMechanism.DedicatedBackendOperation;
     public FanBackendControlSemantics ControlSemantics => new(FanTargetZeroBehavior.StopFanWhileKeepingManualControl,
         FanAutomaticControlRestoreMechanism.DedicatedBackendOperation, "RestoreAuto",
-        new(FanFullSpeedControlMechanism.DedicatedBackendOperation, "SetFullSpeed(true)", "SetFullSpeed(false)"));
+        new(FullSpeedMechanism, "SetFullSpeed(true)", "SetFullSpeed(false)"));
     public FanBackendSnapshot ReadSnapshot() => new(DateTimeOffset.UtcNow, _first,
         FanBackendRuntimeContext.DeclaredFanCount == 1 ? 0 : _second,
         new Dictionary<string, FanBackendRange> { ["fan1"] = new("fan1", 1, 0, 6000), ["fan2"] = new("fan2", 2, 0, 6000) });

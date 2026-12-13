@@ -40,8 +40,8 @@ public sealed class WmiFanBackend : IFanBackend, IFanBackendCapabilityProbe
         _qlcn ? FanAutomaticControlRestoreMechanism.DedicatedBackendOperation : FanAutomaticControlRestoreMechanism.WriteZeroToBothTargets,
         _qlcn ? "QLCN: write 0 once to FAN1 to release both fans" : "Lenovo WMI SetFeatureValue: write 0 to FAN1 and FAN2",
         _qlcn ? new(
-            FanFullSpeedControlMechanism.DedicatedBackendOperation,
-            $"QLCN: apply {XiaoXinQlcn.MaximumRpm} RPM to channels 1 and 4",
+            FanFullSpeedControlMechanism.ConfiguredRpmTargets,
+            "QLCN: apply the configured maximum RPM to channels 1 and 4",
             "QLCN: release both fans through channel 1") : new(
             FanFullSpeedControlMechanism.FeatureToggle,
             "Lenovo WMI SetFeatureValue(0x04020000, 1)",
@@ -106,7 +106,7 @@ public sealed class WmiFanBackend : IFanBackend, IFanBackendCapabilityProbe
     internal static void ApplyQlcnTargets(int fan1Rpm, int fan2Rpm, Action<uint, int> write)
     {
         // WMAE divides nonzero RPM by 100 into an 8-bit EC argument.
-        if (fan1Rpm is < 0 or > XiaoXinQlcn.MaximumRpm || fan2Rpm is < 0 or > XiaoXinQlcn.MaximumRpm ||
+        if (fan1Rpm is < 0 or > 25599 || fan2Rpm is < 0 or > 25599 ||
             fan1Rpm is > 0 and < 100 || fan2Rpm is > 0 and < 100)
             throw new ArgumentOutOfRangeException("RPM");
         try
@@ -147,12 +147,12 @@ public sealed class WmiFanBackend : IFanBackend, IFanBackendCapabilityProbe
     internal static IReadOnlyDictionary<string, FanBackendRange> QlcnLimits(int[] ids, int[] mins)
     {
         if (ids is not [1, 4, ..] || mins.Length < 2 ||
-            mins[0] is < 0 or >= XiaoXinQlcn.MaximumRpm || mins[1] is < 0 or >= XiaoXinQlcn.MaximumRpm)
+            mins[0] is < 0 or >= XiaoXinQlcn.DefaultMaximumRpm || mins[1] is < 0 or >= XiaoXinQlcn.DefaultMaximumRpm)
             throw new InvalidOperationException("Unexpected QLCN fan range table (expected fan IDs 1 and 4 with valid minimum speeds).");
         return new Dictionary<string, FanBackendRange>
         {
-            ["fan1"] = new("fan1", Fan1Id, mins[0], XiaoXinQlcn.MaximumRpm),
-            ["fan2"] = new("fan2", XiaoXinFan2Id, mins[1], XiaoXinQlcn.MaximumRpm)
+            ["fan1"] = new("fan1", Fan1Id, mins[0], XiaoXinQlcn.DefaultMaximumRpm),
+            ["fan2"] = new("fan2", XiaoXinFan2Id, mins[1], XiaoXinQlcn.DefaultMaximumRpm)
         };
     }
 
@@ -163,7 +163,7 @@ public sealed class WmiFanBackend : IFanBackend, IFanBackendCapabilityProbe
             if (_qlcn)
             {
                 _cachedLimits ??= ReadFanLimits();
-                detail = $"QLCN: channels 1 and 4 support paired targets up to {XiaoXinQlcn.MaximumRpm} RPM.";
+                detail = $"QLCN: channels 1 and 4 default to {XiaoXinQlcn.DefaultMaximumRpm} RPM at full speed.";
                 return true;
             }
             using var other = GetActiveOtherMethod();

@@ -1834,10 +1834,12 @@ internal static class Program
         try { readLimits([1, 2], [1800, 1700]); }
         catch (InvalidOperationException) { rejected = true; }
         Assert(rejected, "Unexpected QLCN channels must disable full speed.");
-        rejected = false;
-        try { writePair(6700, 6800, Capture); }
-        catch (ArgumentOutOfRangeException) { rejected = true; }
-        Assert(rejected && writes.Count == 0, "QLCN accepted a target above 6700 RPM.");
+        var custom = CurveProfileStore.NormalizeFanRpmLimits(new FanRpmLimits
+            { Fan1MaximumRpm = 7100, Fan2MaximumRpm = 6900 });
+        writePair(custom.Fan1MaximumRpm, custom.Fan2MaximumRpm, Capture);
+        Assert(writes.SequenceEqual(new (uint, int)[] { (0x04030001,7100), (0x04030004,6900) }),
+            "QLCN defaults capped custom per-fan targets.");
+        writes.Clear();
         writePair(3000, 4200, Capture);
         writePair(2500, 0, Capture);
         writePair(0, 0, Capture);

@@ -74,7 +74,9 @@ public enum FanAutomaticControlRestoreMechanism
 public enum FanFullSpeedControlMechanism
 {
     FeatureToggle,
-    DedicatedBackendOperation
+    DedicatedBackendOperation,
+    // Apply the user's two configured maxima and release them with RestoreAuto.
+    ConfiguredRpmTargets
 }
 
 public sealed record FanFullSpeedControlSemantics(

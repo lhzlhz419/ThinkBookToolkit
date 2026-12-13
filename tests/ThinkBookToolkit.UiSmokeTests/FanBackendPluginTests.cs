@@ -53,7 +53,7 @@ internal static class FanBackendPluginTests
         IFanBackend Load(PluginFanBackendSelection selected) => (IFanBackend)loader.Invoke(null, [directory, selected])!;
         FanBackendRuntimeContext.DeclaredFanCount = 2;
         var backend = Load(selection);
-        VerifyFirmwareAutomaticOverride(new FanController(backend, selection.Identity));
+        VerifyFirmwareAutomaticOverride(new FanController(backend, selection.Identity), backend);
         Check(backend.GetType().Assembly == Load(selection).GetType().Assembly, "Probe and runtime must share backend static synchronization.");
         Check(backend.Name == "Plugin test backend" && AssemblyLoadContext.GetLoadContext(backend.GetType().Assembly) != AssemblyLoadContext.Default,
             "Same-name plugin backend resolved to the legacy assembly.");
@@ -77,18 +77,25 @@ internal static class FanBackendPluginTests
         Console.WriteLine("Fan plugin contract/loader tests passed: " + directory);
     }
 
-    private static void VerifyFirmwareAutomaticOverride(FanController controller)
+    private static void VerifyFirmwareAutomaticOverride(FanController controller, IFanBackend backend)
     {
         var original = System.Threading.SynchronizationContext.Current;
         System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext());
         try
         {
-            var fan = new MainWindow(false, true, new AppSettings(), null, controller);
+            var settings = new AppSettings
+            {
+                FanRpmLimitsCustomized = true,
+                FanRpmLimits = new FanRpmLimits { Fan1MaximumRpm = 7100, Fan2MaximumRpm = 6900 }
+            };
+            CurveProfileStore.SaveSettings(settings);
+            var fan = new MainWindow(false, true, CurveProfileStore.LoadSettings(), null, controller);
             Check(controller.BackendName == "Plugin test backend", "Fan override fixture must use the mock backend.");
             var flags = BindingFlags.NonPublic | BindingFlags.Instance;
             var toggle = (System.Windows.Controls.CheckBox)typeof(MainWindow).GetField("_fullSpeedCheck", flags)!.GetValue(fan)!;
             var action = typeof(MainWindow).GetMethod("ToggleFullSpeedAsync", flags)!;
-            foreach (var enabled in new[] { true, false, true })
+            var mechanism = backend.GetType().GetProperty("FullSpeedMechanism")!;
+            foreach (var enabled in new[] { true, false, true, false, true })
             {
                 toggle.IsChecked = enabled;
                 var task = (Task)action.Invoke(fan, null)!;
@@ -99,7 +106,16 @@ internal static class FanBackendPluginTests
                 var actual = fan.RuntimeSnapshot();
                 Check(actual.IsFullSpeed == enabled && !actual.IsRunning && !actual.ResumeControlAfterFullSpeed,
                     "Toggling full speed from firmware automatic activated a manual strategy.");
+                if (!enabled)
+                    mechanism.SetValue(backend, FanFullSpeedControlMechanism.ConfiguredRpmTargets);
+                else if (backend.ControlSemantics.FullSpeed.Mechanism == FanFullSpeedControlMechanism.ConfiguredRpmTargets)
+                    Check(controller.ReadSnapshot() is { Fan1Rpm: 7100, Fan2Rpm: 6900 },
+                        "Full speed lost the saved per-fan overrides after reload.");
+                else
+                    Check(controller.ReadSnapshot() is { Fan1Rpm: 6000, Fan2Rpm: 6000 },
+                        "Dedicated full speed must still use the backend operation.");
             }
+            mechanism.SetValue(backend, FanFullSpeedControlMechanism.DedicatedBackendOperation);
             // Emulate an in-flight sample whose dispatcher continuation still owns this semaphore.
             var gate = (System.Threading.SemaphoreSlim)typeof(MainWindow).GetField("_fanIoLock", flags)!.GetValue(fan)!;
             gate.Wait();

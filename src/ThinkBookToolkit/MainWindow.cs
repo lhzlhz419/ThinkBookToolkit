@@ -3648,7 +3648,8 @@ public sealed class MainWindow : Window
             if (enabled)
             {
                 _fullSpeedUsesAlternativeMethod =
-                    _settings.UseAlternativeFullSpeedMethod;
+                    _settings.UseAlternativeFullSpeedMethod ||
+                    _fanController.ControlSemantics.FullSpeed.Mechanism == FanFullSpeedControlMechanism.ConfiguredRpmTargets;
                 if (_fullSpeedUsesAlternativeMethod)
                     await WriteAlternativeFullSpeedAsync();
                 else

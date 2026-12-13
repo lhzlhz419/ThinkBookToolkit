@@ -6,7 +6,7 @@ namespace ThinkBookToolkit;
 // Shared by the settings loader and the independently loaded WMI backend.
 internal static class XiaoXinQlcn
 {
-    internal const int MaximumRpm = 6700;
+    internal const int DefaultMaximumRpm = 6700;
     internal static bool IsCurrent { get; } = Detect();
 
     private static bool Detect()
