@@ -430,8 +430,8 @@ internal sealed class SensorRecordingService : IDisposable
                     Add("committedUsedGb", temperatures?.VirtualMemoryUsedGb);
                     Add("committedUtilization", Percentage(temperatures?.VirtualMemoryUsedGb, temperatures?.VirtualMemoryTotalGb));
                     break;
-                case OsdSensor.MemorySlot1Temperature: Add("memorySlot1TemperatureC", MemorySlot(temperatures, 0)); break;
-                case OsdSensor.MemorySlot2Temperature: Add("memorySlot2TemperatureC", MemorySlot(temperatures, 1)); break;
+                case OsdSensor.MemorySlot1Temperature: Add("memorySlot1TemperatureC", temperatures?.MemorySlotTemperature(0)); break;
+                case OsdSensor.MemorySlot2Temperature: Add("memorySlot2TemperatureC", temperatures?.MemorySlotTemperature(1)); break;
                 case OsdSensor.BatteryOutputPower: Add("batteryPowerW", snapshot.Battery?.ChargeDischargePowerW); break;
                 case OsdSensor.BatteryCapacity: Add("batteryCapacityWh", snapshot.Battery?.CurrentCapacityWh); break;
                 case OsdSensor.Fan1Speed: Add("fan1Rpm", snapshot.Fans?.Fan1Rpm); break;
@@ -448,14 +448,6 @@ internal sealed class SensorRecordingService : IDisposable
 
     private static double? Percentage(double? used, double? total) =>
         used.HasValue && total is > 0 ? used.Value * 100 / total.Value : null;
-
-    private static double? MemorySlot(TemperatureSnapshot? value, int slot)
-    {
-        if (value?.MemorySlotTemperaturesC is not { Count: > 0 } readings)
-            return null;
-        var index = readings.Count > 6 ? slot * 6 : slot;
-        return index < readings.Count ? readings[index] : null;
-    }
 
     private static double? StorageMaximum(TemperatureSnapshot? value, int index) =>
         value?.StorageDevices is { } devices && index < devices.Count &&

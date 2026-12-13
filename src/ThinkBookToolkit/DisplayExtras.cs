@@ -126,10 +126,12 @@ internal sealed class DisplayExtras
                 {
                     try
                     {
-                        var (state, _) = await ReadSource(source).ConfigureAwait(false);
+                        var (state, settings) = await ReadSource(source).ConfigureAwait(false);
                         if (state.Available) return state with { Detail = "" };
                         errors.Add(source + ": " + state.Detail);
-                        break;
+                        // An installed Spectrum provider can recognize the panel but
+                        // return no usable timers. Try the other provider in order.
+                        if (!oled || settings is null) break;
                     }
                     catch (Exception ex) { errors.Add(source + ": " + ex.GetBaseException().Message); }
                 }
@@ -159,7 +161,10 @@ internal sealed class DisplayExtras
                     Text(p.Value) != "" && !Success(p.Value))) continue;
                 var timer = (Text(row["trigger"]), Text(row["timer"])) switch
                 {
-                    ("None", "0") => 0, ("Running", "0") => -1, ("KeyMouseIdleHalf", "0") => 300,
+                    // Spectrum 1.0.1.78 ships ModeConfig.ini with Timer=-1 for NONE.
+                    ("None", "0" or "-1") => 0,
+                    ("Running", "0" or "-1") => -1,
+                    ("KeyMouseIdleHalf", "0") => 300,
                     ("KeyMouseIdle", var seconds) when int.TryParse(seconds, NumberStyles.None, CultureInfo.InvariantCulture, out var n) &&
                         n > 0 && Timers.Contains(n) && seconds == n.ToString(CultureInfo.InvariantCulture) => n,
                     _ => (int?)null
@@ -167,6 +172,12 @@ internal sealed class DisplayExtras
                 if (timer.HasValue) result.Values[key] = new(timer.Value, writable && (key != "TaskbarDimmer" || !_darkTaskbar()));
             }
             if (evidence is not null) ToolkitLog.Info($"Spectrum: {evidence}; readable settings={result.Values.Count}.");
+            if (!result.Available && data["SettingList"]?["Items"] is JsonArray items)
+            {
+                var timers = items.OfType<JsonObject>().Where(row => DimmerKeys.Contains(Text(row["key"])))
+                    .Select(row => $"{row["key"]}={row["trigger"]}/{row["timer"]}, enabled={row["enabled"]}, error={row["errorCode"]}");
+                ToolkitLog.Info($"Spectrum {source} returned {items.Count} items. " + string.Join("; ", timers));
+            }
             return (result, data);
         }
         if (source is DisplayBackend.Think or DisplayBackend.DirectThink)

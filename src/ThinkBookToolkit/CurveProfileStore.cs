@@ -17,20 +17,21 @@ public static class CurveProfileStore
     public const int DefaultMaximumFanRpm = 5500;
     public const int AbsoluteMinimumFanRpm = 0;
     public const int AbsoluteMaximumFanRpm = 10000;
+    internal static int DeviceMaximumFanRpm =>
+        XiaoXinQlcn.IsCurrent ? XiaoXinQlcn.MaximumRpm : AbsoluteMaximumFanRpm;
 
     public static FanRpmLimits DefaultFanRpmLimitsForCurrentDevice() =>
-        DefaultFanRpmLimitsForModel(DeviceModelDetector.CurrentIdentity.Model);
+        DefaultFanRpmLimitsForModel(DeviceModelDetector.CurrentIdentity.Model, XiaoXinQlcn.IsCurrent);
 
-    internal static FanRpmLimits DefaultFanRpmLimitsForModel(string model) =>
-        DeviceModelDetector.ModelMatches(model, DeviceModelDetector.ThinkBook14G6PlusImh)
-            ? new FanRpmLimits
-            {
-                Fan1MinimumRpm = DefaultMinimumFanRpm,
-                Fan1MaximumRpm = 6400,
-                Fan2MinimumRpm = DefaultMinimumFanRpm,
-                Fan2MaximumRpm = 6400
-            }
-            : new FanRpmLimits();
+    internal static FanRpmLimits DefaultFanRpmLimitsForModel(string model, bool isQlcn = false)
+    {
+        var maximum = DefaultMaximumFanRpm;
+        if (isQlcn)
+            maximum = XiaoXinQlcn.MaximumRpm;
+        else if (DeviceModelDetector.ModelMatches(model, DeviceModelDetector.ThinkBook14G6PlusImh))
+            maximum = 6400;
+        return new FanRpmLimits { Fan1MaximumRpm = maximum, Fan2MaximumRpm = maximum };
+    }
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -496,9 +497,9 @@ public static class CurveProfileStore
             settings.PowerSettingsLockTarget = null;
         }
         settings.PowerSettingsLocksByMode = NormalizePowerModeLocks(
-            settings.PowerSettingsLocksByMode);
+            settings.PowerSettingsLocksByMode, preserveUnchanged: true);
         settings.NvApiPowerSettingsLocksByMode = NormalizePowerModeLocks(
-            settings.NvApiPowerSettingsLocksByMode);
+            settings.NvApiPowerSettingsLocksByMode, preserveUnchanged: true);
         settings.GpuOverclock = GpuOverclockPolicy.Normalize(
             settings.GpuOverclock);
         settings.Automations = AutomationSettingsDefaults.Normalize(
@@ -591,7 +592,7 @@ public static class CurveProfileStore
 
     internal static Dictionary<string, PowerModeLockSettings>
         NormalizePowerModeLocks(
-            IReadOnlyDictionary<string, PowerModeLockSettings>? profiles)
+            IReadOnlyDictionary<string, PowerModeLockSettings>? profiles, bool preserveUnchanged = false)
     {
         var normalized = new Dictionary<string, PowerModeLockSettings>(
             StringComparer.OrdinalIgnoreCase);
@@ -613,11 +614,19 @@ public static class CurveProfileStore
             {
                 continue;
             }
+            // In-flight power writes use profile identity to reject stale changes.
+            // Saving unrelated settings must not invalidate an unchanged profile.
+            var accepted = PowerLockAcceptancePolicy.NormalizeAccepted(pair.Value.Target, pair.Value.AcceptedTarget, locks);
+            if (preserveUnchanged && locks == pair.Value.Locks && accepted == pair.Value.AcceptedTarget)
+            {
+                normalized[mode.ToString()] = pair.Value;
+                continue;
+            }
             normalized[mode.ToString()] = new PowerModeLockSettings
             {
                 Locks = locks,
                 Target = pair.Value.Target,
-                AcceptedTarget = PowerLockAcceptancePolicy.NormalizeAccepted(pair.Value.Target, pair.Value.AcceptedTarget, locks)
+                AcceptedTarget = accepted
             };
         }
         return normalized;
@@ -1332,7 +1341,7 @@ public static class CurveProfileStore
         Math.Clamp(
             SnapRpm(value),
             AbsoluteMinimumFanRpm,
-            AbsoluteMaximumFanRpm - 100);
+            DeviceMaximumFanRpm - 100);
 
     private static int NormalizeMaximum(int minimum, int maximum)
     {
@@ -1340,11 +1349,11 @@ public static class CurveProfileStore
         var normalizedMaximum = Math.Clamp(
             SnapRpm(maximum),
             AbsoluteMinimumFanRpm + 100,
-            AbsoluteMaximumFanRpm);
+            DeviceMaximumFanRpm);
         return normalizedMaximum > normalizedMinimum
             ? normalizedMaximum
             : Math.Min(
-                AbsoluteMaximumFanRpm,
+                DeviceMaximumFanRpm,
                 normalizedMinimum + 100);
     }
 

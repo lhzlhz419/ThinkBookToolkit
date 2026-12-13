@@ -58,7 +58,9 @@ public sealed record TemperatureSnapshot(
     public double? PhysicalMemoryTotalGb { get; init; }
     public double? VirtualMemoryUsedGb { get; init; }
     public double? VirtualMemoryTotalGb { get; init; }
-    public IReadOnlyList<double> MemorySlotTemperaturesC { get; init; } = [];
+    public IReadOnlyList<double?> MemorySlotTemperaturesC { get; init; } = [];
+    internal double? MemorySlotTemperature(int slot) =>
+        slot >= 0 && slot < MemorySlotTemperaturesC.Count ? MemorySlotTemperaturesC[slot] : null;
     public IReadOnlyList<StorageTemperatureSnapshot> StorageDevices { get; init; } = [];
 }
 

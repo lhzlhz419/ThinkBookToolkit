@@ -127,12 +127,14 @@ internal static class HardwareAccelerationManager
         return new(integrated, discrete, names);
     }
 
-    private static bool IsIntegratedAdapter(string name) =>
+    internal static bool IsIntegratedAdapter(string name) =>
         name.Contains("Intel", StringComparison.OrdinalIgnoreCase) &&
         (name.Contains("Graphics", StringComparison.OrdinalIgnoreCase) || name.Contains("Arc", StringComparison.OrdinalIgnoreCase)) &&
         !IsDiscreteAdapter(name) ||
         name.Contains("AMD Radeon(TM) Graphics", StringComparison.OrdinalIgnoreCase) ||
-        name.Equals("AMD Radeon Graphics", StringComparison.OrdinalIgnoreCase);
+        name.Equals("AMD Radeon Graphics", StringComparison.OrdinalIgnoreCase) ||
+        System.Text.RegularExpressions.Regex.IsMatch(name, @"\bRadeon(?:\(TM\))?\s+\d{3,4}M\b",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
     internal static bool IsDiscreteAdapter(string name) =>
         name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) ||

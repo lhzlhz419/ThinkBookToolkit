@@ -193,6 +193,21 @@ internal static class DisplayExtrasTests
             return Json("""{"ErrorCode":"Success"}""");
         }, () => true);
         var oledState = await oled.ReadAsync(true);
+        var defaults = Json("""{"SettingList":{"Items":[{"key":"TaskbarDimmer","enabled":"True","trigger":"None","timer":"-1","errorCode":""},{"key":"BackgroundDimmer","enabled":"True","trigger":"None","timer":"-1","errorCode":""},{"key":"DisplayDimmer","enabled":"True","trigger":"None","timer":"-1","errorCode":""}]}}""");
+        var spectrum = new DisplayExtras((source, _, command, payload) =>
+        {
+            if (command == "Get-Capability") return Task.FromResult(caps);
+            if (source == DisplayBackend.Spectrum) return Task.FromResult(Json("""{"SettingList":{"Items":[]}}"""));
+            if (command == "Get-DisplaySettings") return Task.FromResult(defaults);
+            defaults = payload!;
+            return Task.FromResult(Json("""{"ErrorCode":"Success"}"""));
+        }, () => false);
+        var factoryState = await spectrum.ReadAsync(true);
+        Check(factoryState.Source == DisplayBackend.DirectSpectrum && factoryState.Values.Count == 3 &&
+            factoryState.Values.Values.All(row => row.Value == 0 && row.Writable), "Spectrum factory timers must show Never dim.");
+        var dimmed = await spectrum.SetAsync(factoryState.Source, "DisplayDimmer", 120, () => true);
+        Check(dimmed.Error is null && dimmed.State.Values["DisplayDimmer"].Value == 120 &&
+            defaults["SettingList"]!["Items"]![0]!["timer"]!.ToString() == "-1", "Spectrum overwrote untouched factory timers.");
         Check(oledState.Values.Count == 3 && !oledState.Values["TaskbarDimmer"].Writable &&
             oledState.Values["DisplayDimmer"].Value == 300 && oledState.Values["BackgroundDimmer"].Value == 0, "OLED row restrictions or legacy timer misread.");
         var panelChanged = await oled.SetAsync(DisplayBackend.Spectrum, "BackgroundDimmer", 120, () => false);

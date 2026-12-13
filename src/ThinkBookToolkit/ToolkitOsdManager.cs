@@ -1124,12 +1124,8 @@ internal static class OsdSensorCatalog
                 value?.VirtualMemoryUsedGb,
                 value?.VirtualMemoryTotalGb,
                 memoryDisplayMode),
-            OsdSensor.MemorySlot1Temperature => MemorySlotTemperature(
-                value,
-                0),
-            OsdSensor.MemorySlot2Temperature => MemorySlotTemperature(
-                value,
-                1),
+            OsdSensor.MemorySlot1Temperature => Temperature(value?.MemorySlotTemperature(0)),
+            OsdSensor.MemorySlot2Temperature => Temperature(value?.MemorySlotTemperature(1)),
             OsdSensor.Storage1Temperature => StorageTemperature(value, 0, multipleTemperatureMode),
             OsdSensor.Storage2Temperature => StorageTemperature(value, 1, multipleTemperatureMode),
             OsdSensor.Storage3Temperature => StorageTemperature(value, 2, multipleTemperatureMode),
@@ -1203,11 +1199,11 @@ internal static class OsdSensorCatalog
                 settings.VramTemperatureWarning,
                 settings.VramTemperatureCritical),
             OsdSensor.MemorySlot1Temperature => HighSeverity(
-                MemorySlotTemperatureValue(value, 0),
+                value?.MemorySlotTemperature(0),
                 settings.MemoryTemperatureWarning,
                 settings.MemoryTemperatureCritical),
             OsdSensor.MemorySlot2Temperature => HighSeverity(
-                MemorySlotTemperatureValue(value, 1),
+                value?.MemorySlotTemperature(1),
                 settings.MemoryTemperatureWarning,
                 settings.MemoryTemperatureCritical),
             OsdSensor.Storage1Temperature => StorageSeverity(value, 0, settings),
@@ -1355,31 +1351,6 @@ internal static class OsdSensorCatalog
             OsdMemoryDisplayMode.Percentage => percentage,
             _ => $"{values} ({percentage})"
         };
-    }
-
-    private static string? MemorySlotTemperature(
-        TemperatureSnapshot? value,
-        int slot)
-    {
-        if (value?.MemorySlotTemperaturesC is not { Count: > 0 } temperatures)
-            return null;
-        // Keep this identical to the overview page: the telemetry reader may
-        // expose up to six readings for each DIMM, but the slot row displays
-        // only the first one (indices 0 and 6).
-        var index = temperatures.Count > 6 ? slot * 6 : slot;
-        return index < temperatures.Count
-            ? Temperature(temperatures[index])
-            : null;
-    }
-
-    private static double? MemorySlotTemperatureValue(
-        TemperatureSnapshot? value,
-        int slot)
-    {
-        if (value?.MemorySlotTemperaturesC is not { Count: > 0 } temperatures)
-            return null;
-        var index = temperatures.Count > 6 ? slot * 6 : slot;
-        return index < temperatures.Count ? temperatures[index] : null;
     }
 
     private static string? StorageTemperature(

@@ -28,6 +28,7 @@ public sealed class TemperatureReader : IDisposable
     private long _lastSuccessfulSample;
     private readonly Dictionary<(string Name, string Identifier), CoreClockKind> _coreClockClasses = new();
     private bool _loggedLpeChannels;
+    private int _memoryTemperatureCount = -1;
 
     internal static IReadOnlyDictionary<int, byte>
         HybridCoreEfficiencyClassesForTesting() =>
@@ -225,16 +226,25 @@ public sealed class TemperatureReader : IDisposable
             _loggedLpeChannels = true;
         }
 
-        var memoryTemperatures = sensors
-            .Where(sensor => sensor.SensorType == SensorType.Temperature)
-            .Where(sensor => !IsGpu(sensor.RootHardwareType))
-            .Where(sensor =>
-                sensor.RootHardwareType == HardwareType.Memory ||
-                ContainsAny(sensor, ["dimm", "dram", "memory module", "ddr4", "ddr5"]))
-            .Select(sensor => sensor.Value)
-            .Where(IsPlausibleTemperature)
-            .Take(12)
+        var memorySensors = sensors
+            .Where(sensor => sensor.SensorType == SensorType.Temperature &&
+                !IsGpu(sensor.RootHardwareType) && IsPlausibleTemperature(sensor.Value) &&
+                IsMemoryTemperature(sensor.Name, sensor.HardwareType == HardwareType.Memory))
             .ToArray();
+        // Keep the slot occupied even if a DIMM temporarily has no reading.
+        var memoryTemperatures = hardware
+            .Where(item => item.HardwareType == HardwareType.Memory &&
+                item.Identifier.StartsWith("/memory/dimm/", StringComparison.OrdinalIgnoreCase))
+            .Select(item => memorySensors.FirstOrDefault(sensor => sensor.RootIdentifier == item.Identifier)?.Value)
+            .ToArray();
+        if (!memoryTemperatures.Any(value => value.HasValue))
+            memoryTemperatures = memorySensors.Select(sensor => (double?)sensor.Value).ToArray();
+        var readable = memoryTemperatures.Count(value => value.HasValue);
+        if (_memoryTemperatureCount != readable)
+        {
+            _memoryTemperatureCount = readable;
+            ToolkitLog.Info($"Readable memory temperature channels: {_memoryTemperatureCount}.");
+        }
 
         // 硬盘温度与健康度由同一个 DiskInfoToolkit 设备对象、
         // 在同一次 RefreshVolatileData() 后读取，不再创建第二个 LHM Computer。
@@ -249,15 +259,17 @@ public sealed class TemperatureReader : IDisposable
                 cpuSensors,
                 SensorType.Load,
                 ["cpu core", "core"]);
+        var gpuName = isolatedGpu?.Name ?? retainedGpu?.GpuName ?? string.Empty;
+        var discreteGpu = HardwareAccelerationManager.IsIntegratedAdapter(gpuName) ? null : isolatedGpu;
         return new TemperatureSnapshot(
             cpuTemperature.Sensor?.Value,
             isolatedGpu?.CoreTemperatureC,
-            isolatedGpu?.MemoryTemperatureC,
+            discreteGpu?.MemoryTemperatureC,
             cpuPower,
             isolatedGpu?.PowerW,
             cpuTemperature.Name,
             isolatedGpu?.CoreTemperatureSensor ?? "not found",
-            isolatedGpu?.MemoryTemperatureSensor ?? "not found")
+            discreteGpu?.MemoryTemperatureSensor ?? "not found")
         {
             CpuName = cpuHardware?.Name ?? string.Empty,
             CpuLoadPercent = cpuLoad,
@@ -276,13 +288,13 @@ public sealed class TemperatureReader : IDisposable
             CpuMaximumClockMhz = cpuClocks.Length > 0
                 ? cpuClocks.Max()
                 : null,
-            GpuName = isolatedGpu?.Name ?? retainedGpu?.GpuName ?? string.Empty,
+            GpuName = gpuName,
             GpuLoadPercent = isolatedGpu?.LoadPercent,
-            GpuMemoryLoadPercent = isolatedGpu?.MemoryLoadPercent,
+            GpuMemoryLoadPercent = discreteGpu?.MemoryLoadPercent,
             GpuCoreClockMhz = isolatedGpu?.CoreClockMhz,
-            GpuMemoryClockMhz = isolatedGpu?.MemoryClockMhz,
-            GpuHotSpotTempC = isolatedGpu?.HotSpotTemperatureC,
-            VramChipTemperaturesC = isolatedGpu?.MemoryChipTemperaturesC ?? [],
+            GpuMemoryClockMhz = discreteGpu?.MemoryClockMhz,
+            GpuHotSpotTempC = discreteGpu?.HotSpotTemperatureC,
+            VramChipTemperaturesC = discreteGpu?.MemoryChipTemperaturesC ?? [],
             DiscreteGpuState = isolatedGpu?.DiscreteGpuState ?? DiscreteGpuActivityState.Unknown,
             GpuBlockers = isolatedGpu?.Blockers,
             GpuPerformanceState = isolatedGpu?.PerformanceState ?? string.Empty,
@@ -583,6 +595,21 @@ public sealed class TemperatureReader : IDisposable
         }
         index = -1;
         return false;
+    }
+
+    internal static bool IsMemoryTemperature(string name, bool memoryHardware)
+    {
+        // LHM also publishes SPD limits and sensor resolution as temperatures.
+        if (name.Contains("Limit", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Resolution", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Threshold", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return memoryHardware || name.Contains("DIMM", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("DRAM", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("LPDDR", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Memory Module", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("DDR4", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("DDR5", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsGpu(HardwareType type) =>

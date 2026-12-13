@@ -114,12 +114,11 @@ internal sealed class ToolkitOverviewPage : ToolkitPageBase,
             ["core-temperature", "power"],
             "GPU",
             nameof(OverviewViewModel.CompactGpu),
-            Detail(
-                OverviewCardIds.Gpu,
-                ("core-temperature", L("温度", "Temperature")),
-                ("power", L("功耗", "Power"))),
+            "",
             "\uE7F4",
-            "#A984FF");
+            "#A984FF",
+            nameof(OverviewViewModel.CompactGpuDetail),
+            nameof(OverviewViewModel.CompactGpuVisible));
         Add(
             OverviewCardIds.Battery,
             ["charge", "capacity", "health", "power"],
@@ -138,12 +137,11 @@ internal sealed class ToolkitOverviewPage : ToolkitPageBase,
             ["utilization", "average-temperature"],
             L("内存", "Memory"),
             nameof(OverviewViewModel.CompactMemory),
-            Detail(
-                OverviewCardIds.MemoryStorage,
-                ("utilization", L("利用率", "Utilization")),
-                ("average-temperature", L("温度", "Temperature"))),
+            "",
             "\uE950",
-            "#49BCE8");
+            "#49BCE8",
+            nameof(OverviewViewModel.CompactMemoryDetail),
+            nameof(OverviewViewModel.CompactMemoryVisible));
         Add(
             OverviewCardIds.Fans,
             DeviceModelDetector.HasSecondFan()
@@ -216,7 +214,9 @@ internal sealed class ToolkitOverviewPage : ToolkitPageBase,
             string property,
             string detail,
             string glyph,
-            string accent)
+            string accent,
+            string? detailProperty = null,
+            string? visibilityProperty = null)
         {
             if (!OverviewLayoutDefaults.AnyItemEnabled(
                     layout,
@@ -240,7 +240,9 @@ internal sealed class ToolkitOverviewPage : ToolkitPageBase,
                 glyph,
                 accent,
                 20,
-                true);
+                true,
+                detailProperty,
+                visibilityProperty);
             card.Tag = cardId;
             metrics.Children.Add(card);
         }

@@ -34,7 +34,10 @@ internal sealed record GpuMonitorSnapshot(
     string CoreTemperatureSensor,
     string MemoryTemperatureSensor,
     DiscreteGpuActivityState DiscreteGpuState,
-    string PerformanceState, GpuSleepBlockers? Blockers = null);
+    string PerformanceState, GpuSleepBlockers? Blockers = null)
+{
+    internal string PowerSensor { get; init; } = "not found";
+}
 
 internal static class GpuMonitorWorker
 {
@@ -230,7 +233,7 @@ internal static class GpuMonitorWorker
                 {
                     log.Info(string.IsNullOrWhiteSpace(nextGpuName)
                         ? "No usable GPU telemetry source is currently available."
-                        : $"GPU telemetry source changed to {nextGpuName}.");
+                        : $"GPU telemetry source changed to {nextGpuName}. Core temperature sensor: {snapshot?.CoreTemperatureSensor}; power sensor: {snapshot?.PowerSensor}.");
                     selectedGpuName = nextGpuName;
                 }
                 output.WriteLine(JsonSerializer.Serialize(snapshot));
@@ -368,6 +371,7 @@ internal static class GpuMonitorWorker
             SensorType.Load,
             ["gpu memory", "memory"]);
 
+        var power = PickPower(gpu.Sensors);
         return new GpuMonitorSnapshot(
             gpu.Name,
             PickValue(gpu.Sensors, SensorType.Load, ["gpu core", "core"]) ??
@@ -383,11 +387,11 @@ internal static class GpuMonitorWorker
             privateValues.HotSpotTemperatureC ?? lhmHotSpot.Sensor?.Value,
             memoryTemperature.Sensor?.Value,
             privateValues.MemoryChipTemperaturesC,
-            PickPower(gpu.Sensors),
+            power?.Value,
             coreTemperature.Name,
             memoryTemperature.Name,
             activity.State,
-            activity.PerformanceState, activity.Blockers);
+            activity.PerformanceState, activity.Blockers) { PowerSensor = power?.Name ?? "not found" };
     }
 
     private static GpuMonitorSnapshot StateOnlySnapshot(
@@ -461,7 +465,7 @@ internal static class GpuMonitorWorker
             .Select(sensor => (double?)sensor.Value)
             .FirstOrDefault();
 
-    private static double? PickPower(IEnumerable<SensorReading> sensors)
+    private static SensorReading? PickPower(IEnumerable<SensorReading> sensors)
     {
         var power = sensors.Where(sensor => sensor.Type == SensorType.Power).ToArray();
         return power
@@ -469,8 +473,8 @@ internal static class GpuMonitorWorker
                 sensor,
                 ["gpu power", "gpu package", "package", "total board", "board power"]))
             .OrderByDescending(sensor => sensor.Value)
-            .FirstOrDefault()?.Value ??
-            power.OrderByDescending(sensor => sensor.Value).FirstOrDefault()?.Value;
+            .FirstOrDefault() ??
+            power.OrderByDescending(sensor => sensor.Value).FirstOrDefault();
     }
 
     private static double? CalculateMemoryLoad(IReadOnlyList<SensorReading> sensors)

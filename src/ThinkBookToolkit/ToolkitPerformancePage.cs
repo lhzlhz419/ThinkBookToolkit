@@ -220,9 +220,11 @@ internal sealed class ToolkitPerformancePage : ToolkitPageBase,
             ["core-temperature", "power"],
             "GPU",
             nameof(PerformanceViewModel.CompactGpu),
-            L("温度 / 功耗", "Temperature / power"),
+            "",
             "\uE7F4",
-            "#A984FF");
+            "#A984FF",
+            detailProperty: nameof(PerformanceViewModel.CompactGpuDetail),
+            visibilityProperty: nameof(PerformanceViewModel.CompactGpuVisible));
         Add(
             OverviewCardIds.Gpu,
             ["vram-temperature", "hotspot-temperature"],
@@ -230,7 +232,8 @@ internal sealed class ToolkitPerformancePage : ToolkitPageBase,
             nameof(PerformanceViewModel.CompactVramAndHotSpot),
             L("显存 / 热点", "VRAM / hot spot"),
             "\uE7F4",
-            "#49BCE8");
+            "#49BCE8",
+            visibilityProperty: nameof(PerformanceViewModel.DedicatedGpuMetricsVisible));
         Add(
             OverviewCardIds.Fans,
             _hasSecondFan
@@ -266,7 +269,9 @@ internal sealed class ToolkitPerformancePage : ToolkitPageBase,
             string property,
             string detail,
             string glyph,
-            string accent)
+            string accent,
+            string? detailProperty = null,
+            string? visibilityProperty = null)
         {
             if (!OverviewLayoutDefaults.AnyItemEnabled(
                     layout,
@@ -284,7 +289,9 @@ internal sealed class ToolkitPerformancePage : ToolkitPageBase,
                 glyph,
                 accent,
                 18,
-                true));
+                true,
+                detailProperty,
+                visibilityProperty));
         }
     }
 

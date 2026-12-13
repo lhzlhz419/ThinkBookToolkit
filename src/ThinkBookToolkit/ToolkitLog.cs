@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Reflection;
 using System.Text;
 
 namespace ThinkBookToolkit;
@@ -68,7 +69,8 @@ internal static class ToolkitLog
                 {
                     AutoFlush = true
                 };
-                Info("ThinkBook Toolkit started.");
+                var version = typeof(ToolkitLog).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+                Info($"ThinkBook Toolkit started. Build={version}");
                 Info($"Process: {Environment.ProcessId}; OS: {Environment.OSVersion}; " +
                      $"64-bit process: {Environment.Is64BitProcess}");
             }

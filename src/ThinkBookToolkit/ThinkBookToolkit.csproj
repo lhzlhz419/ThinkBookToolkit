@@ -32,6 +32,7 @@
     <ProjectReference Include="..\ThinkBookToolkit.PluginUi\ThinkBookToolkit.PluginUi.csproj" />
     <ProjectReference Include="..\ThinkBookToolkit.PluginHost\ThinkBookToolkit.PluginHost.csproj" ReferenceOutputAssembly="false" Private="false" />
     <ProjectReference Include="..\ThinkBookToolkit.FanBackend.Wmi\ThinkBookToolkit.FanBackend.Wmi.csproj" />
+    <Compile Include="..\ThinkBookToolkit.FanBackend.Wmi\XiaoXinQlcn.cs" Link="XiaoXinQlcn.cs" />
     <ProjectReference Include="..\..\external\NvAPIWrapper\NvAPIWrapper\NvAPIWrapper.csproj"
                       AdditionalProperties="Configuration=$(Configuration);Platform=AnyCPU;NoWarn=1591;NuGetAudit=false" />
     <Compile Include="..\ThinkBookToolkit.Guardian\Program.cs" Link="Guardian\GuardianEntryPoint.cs" />

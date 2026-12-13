@@ -870,6 +870,32 @@ internal static class Program
                PropertyText(telemetryViewModel, "MemorySlot2Temperature") == "-",
             "Missing memory-slot temperatures are not represented correctly.");
         var populatedTemperatures = runtime.Snapshot.Temperatures!;
+        var monitor = (HardwareMonitorViewModel)telemetryViewModel;
+        Assert(monitor.MemorySlot1TemperatureVisible && !monitor.MemorySlot2TemperatureVisible &&
+               monitor.DedicatedGpuMetricsVisible, "Sensor rows do not match a single reporting DIMM and discrete GPU.");
+        var integrated = populatedTemperatures with
+        {
+            GpuName = "Intel(R) Arc(TM) 130T GPU (16GB)", GpuTempC = null, GpuPowerW = 0.1,
+            MemorySlotTemperaturesC = [], DiscreteGpuState = DiscreteGpuActivityState.NotPresent
+        };
+        monitor.Update(runtime.Snapshot with { Temperatures = integrated });
+        Assert(!monitor.DedicatedGpuMetricsVisible && !monitor.GpuCoreTemperatureVisible &&
+               !monitor.MemorySlot1TemperatureVisible && !monitor.MemorySlot2TemperatureVisible &&
+               monitor.CompactGpu == "0.1 W" && !monitor.CompactMemory.Contains("--"),
+            "Missing LPDDR temperatures or discrete-only metrics appeared on integrated graphics.");
+        monitor.Update(runtime.Snapshot with { Temperatures = integrated with { GpuTempC = 50, MemorySlotTemperaturesC = [41, 43] } });
+        Assert(monitor.GpuCoreTemperatureVisible && monitor.MemorySlot2TemperatureVisible &&
+               monitor.MemorySlot2Temperature == "43.0 °C" && !monitor.DedicatedGpuMetricsVisible,
+            "Valid integrated graphics or LPDDR temperatures were hidden.");
+        Assert(TemperatureReader.IsMemoryTemperature("LPDDR5X", false) &&
+               TemperatureReader.IsMemoryTemperature("DIMM #1", true) &&
+               !TemperatureReader.IsMemoryTemperature("Temperature Sensor Resolution", true) &&
+               !TemperatureReader.IsMemoryTemperature("Thermal Sensor Critical High Limit", true),
+            "Memory metadata was treated as a live temperature.");
+        monitor.Update(runtime.Snapshot with { Temperatures = integrated with { MemorySlotTemperaturesC = [null, 44] } });
+        Assert(!monitor.MemorySlot1TemperatureVisible && monitor.MemorySlot2TemperatureVisible &&
+               monitor.MemoryAverageTemperature == "44.0 °C", "A missing DIMM reading shifted the second slot or biased its average.");
+        monitor.Update(runtime.Snapshot);
         runtime.SetSnapshotForTesting(runtime.Snapshot with
         {
             FanTarget = new FanTargets(0, 0),
@@ -1783,6 +1809,35 @@ internal static class Program
             .CreateDelegate<Action<int, int, Action<uint, int>>>();
         var writes = new List<(uint, int)>();
         void Capture(uint id, int rpm) => writes.Add((id, rpm));
+        const string xiaoXin = "XiaoXinPro 14 IAH10";
+        Assert(XiaoXinQlcn.Matches("QLCN36WW", "83JK0000CD", null) &&
+               XiaoXinQlcn.Matches("QLCN36WW", null, "XiaoXinPro 14 IAX10") &&
+               !XiaoXinQlcn.Matches("R2CN61WW", "83JK0000CD", xiaoXin) &&
+               !XiaoXinQlcn.Matches("QLCN36WW", "Other", "Other"),
+            "QLCN fan limits must be specific to the supported XiaoXin models.");
+        var defaults = CurveProfileStore.DefaultFanRpmLimitsForModel(xiaoXin, XiaoXinQlcn.Matches("QLCN36WW", null, xiaoXin));
+        Assert(defaults is { Fan1MaximumRpm: 6700, Fan2MaximumRpm: 6700 } &&
+               CurveProfileStore.DefaultFanRpmLimitsForModel(xiaoXin) is { Fan1MaximumRpm: 5500, Fan2MaximumRpm: 5500 },
+            "QLCN fan limits must apply before curves are loaded.");
+        var readLimits = wmiBackend.GetType().GetMethod("QlcnLimits", BindingFlags.Static | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<int[], int[], IReadOnlyDictionary<string, FanBackendRange>>>();
+        var limits = readLimits([1, 4], [1800, 1700]);
+        Assert(limits["fan1"] is { Id: 0x04030001, MinRpm: 1800, MaxRpm: 6700 } &&
+               limits["fan2"] is { Id: 0x04030004, MinRpm: 1700, MaxRpm: 6700 },
+            "QLCN fan ranges lost a firmware minimum or the model-specific maximum.");
+        writePair(limits["fan1"].MaxRpm, limits["fan2"].MaxRpm, Capture);
+        writePair(0, 0, Capture);
+        Assert(writes.SequenceEqual(new (uint, int)[] { (0x04030001,6700), (0x04030004,6700), (0x04030001,0) }),
+            "QLCN full speed used the wrong channels, limits, or release.");
+        writes.Clear();
+        var rejected = false;
+        try { readLimits([1, 2], [1800, 1700]); }
+        catch (InvalidOperationException) { rejected = true; }
+        Assert(rejected, "Unexpected QLCN channels must disable full speed.");
+        rejected = false;
+        try { writePair(6700, 6800, Capture); }
+        catch (ArgumentOutOfRangeException) { rejected = true; }
+        Assert(rejected && writes.Count == 0, "QLCN accepted a target above 6700 RPM.");
         writePair(3000, 4200, Capture);
         writePair(2500, 0, Capture);
         writePair(0, 0, Capture);
@@ -5604,11 +5659,21 @@ internal static class Program
         Assert((bool)page.GetType().GetMethod("TryCollectPower", flags)!.Invoke(page, args)!, "MMIO power draft rejected.");
         var draft = (PowerSettingsState)args[0]!;
         Assert(draft == (original with { CpuPl1 = 40 }), "Applying one edit changed the MMIO backend or unrelated target fields.");
+        var currentProfile = runtime.Settings.PowerSettingsLocksByMode[ItsMode.Intelligent.ToString()];
+        var otherMode = original with { CpuPl1 = 65, CpuPl2 = 80, CpuTurboTimeLimit = 64 };
+        runtime.Settings.PowerSettingsLocksByMode[ItsMode.Performance.ToString()] =
+            new PowerModeLockSettings { Locks = currentProfile.Locks, Target = otherMode };
+        CurveProfileStore.SaveSettings(runtime.Settings);
+        Assert(ReferenceEquals(currentProfile, runtime.Settings.PowerSettingsLocksByMode[ItsMode.Intelligent.ToString()]),
+            "An unrelated settings save invalidated a pending power edit.");
         // Exercise the post-write path with simulated firmware feedback.
         typeof(ToolkitRuntimeService).GetMethod("UpdatePowerLockTargetAfterApply", flags)!.Invoke(runtime, [draft with { CpuPl1 = 38 }, draft]);
         page.GetType().GetMethod("SyncPowerLockControls", flags)!.Invoke(page, [true]);
         var toggles = GetPrivateField<Dictionary<PowerSetting, CheckBox>>(page, "_powerLockToggles");
-        var saved = CurveProfileStore.LoadSettings().PowerSettingsLocksByMode[ItsMode.Intelligent.ToString()];
+        var reloaded = CurveProfileStore.LoadSettings().PowerSettingsLocksByMode;
+        Assert(reloaded[ItsMode.Performance.ToString()].Target == otherMode,
+            "Saving an MMIO edit changed a different mode after reload.");
+        var saved = reloaded[ItsMode.Intelligent.ToString()];
         Assert(toggles[PowerSetting.CpuPl1].IsChecked == true && toggles[PowerSetting.CpuPl2].IsChecked == true &&
                saved.Locks.CpuPl1 && saved.Locks.CpuPl2 && saved.Target == draft &&
                PowerLockAcceptancePolicy.Effective(saved)?.CpuPl1 == 38, "MMIO locks, requested limits or readback lost after apply and reload.");
@@ -5923,8 +5988,7 @@ internal static class Program
                 PhysicalMemoryTotalGb = 32,
                 VirtualMemoryUsedGb = 20,
                 VirtualMemoryTotalGb = 40,
-                MemorySlotTemperaturesC =
-                    [45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56],
+                MemorySlotTemperaturesC = [45, 51],
                 StorageDevices =
                 [
                     new StorageTemperatureSnapshot("SSD", [35, 40])

@@ -329,7 +329,9 @@ internal abstract class ToolkitPageBase : UserControl, IDisposable
         string glyph,
         string accent,
         double valueFontSize = 22,
-        bool keepValueOnOneLine = false)
+        bool keepValueOnOneLine = false,
+        string? detailProperty = null,
+        string? visibilityProperty = null)
     {
         value.Foreground = Brush(Palette.Text);
         value.FontSize = valueFontSize;
@@ -355,15 +357,18 @@ internal abstract class ToolkitPageBase : UserControl, IDisposable
         });
         content.Children.Add(header);
         content.Children.Add(value);
-        content.Children.Add(new TextBlock
+        var caption = new TextBlock
         {
             Text = detail,
             TextWrapping = TextWrapping.Wrap,
             Foreground = Brush(Palette.Muted),
             FontSize = 12,
             Margin = new Thickness(0, 5, 0, 0)
-        });
-        return new Border
+        };
+        if (detailProperty is not null)
+            caption.SetBinding(TextBlock.TextProperty, new Binding(detailProperty));
+        content.Children.Add(caption);
+        var card = new Border
         {
             MinHeight = 126,
             Background = Brush(Palette.Surface),
@@ -373,6 +378,8 @@ internal abstract class ToolkitPageBase : UserControl, IDisposable
             Padding = new Thickness(16),
             Child = content
         };
+        BindVisibility(card, visibilityProperty);
+        return card;
     }
 
     protected AdaptiveUniformPanel HardwareMonitorCards(
@@ -406,22 +413,25 @@ internal abstract class ToolkitPageBase : UserControl, IDisposable
             new MonitorSection(null,
             [
                 new(L("利用率", "Utilization"), nameof(HardwareMonitorViewModel.GpuUtilization), ItemId: "utilization"),
-                new(L("显存利用率", "VRAM utilization"), nameof(HardwareMonitorViewModel.GpuMemoryUtilization), ItemId: "vram-utilization"),
+                new(L("显存利用率", "VRAM utilization"), nameof(HardwareMonitorViewModel.GpuMemoryUtilization), ItemId: "vram-utilization", VisibilityProperty: nameof(HardwareMonitorViewModel.DedicatedGpuMetricsVisible)),
                 new(
                     L("核心频率", "Core frequency"),
                     nameof(HardwareMonitorViewModel.GpuCoreFrequency),
                     false,
                     L("显存频率", "VRAM frequency"),
                     nameof(HardwareMonitorViewModel.GpuMemoryFrequency),
-                    "core-frequency", "vram-frequency"),
+                    "core-frequency", "vram-frequency",
+                    SecondaryVisibilityProperty: nameof(HardwareMonitorViewModel.DedicatedGpuMetricsVisible)),
                 new(
                     L("核心温度", "Core temperature"),
                     nameof(HardwareMonitorViewModel.GpuCoreTemperature),
                     false,
                     L("热点温度", "Hot spot temperature"),
                     nameof(HardwareMonitorViewModel.GpuHotSpotTemperature),
-                    "core-temperature", "hotspot-temperature"),
-                new(L("显存温度", "VRAM temperature"), nameof(HardwareMonitorViewModel.GpuMemoryTemperature), ItemId: "vram-temperature"),
+                    "core-temperature", "hotspot-temperature",
+                    nameof(HardwareMonitorViewModel.GpuCoreTemperatureVisible),
+                    nameof(HardwareMonitorViewModel.DedicatedGpuMetricsVisible)),
+                new(L("显存温度", "VRAM temperature"), nameof(HardwareMonitorViewModel.GpuMemoryTemperature), ItemId: "vram-temperature", VisibilityProperty: nameof(HardwareMonitorViewModel.DedicatedGpuMetricsVisible)),
                 new(L("功耗", "Power"), nameof(HardwareMonitorViewModel.GpuPower), ItemId: "power")
             ])), layout);
         if (includeBattery)
@@ -443,8 +453,8 @@ internal abstract class ToolkitPageBase : UserControl, IDisposable
             [
                 new(L("物理内存", "Physical memory"), nameof(HardwareMonitorViewModel.PhysicalMemory), ItemId: "physical-memory"),
                 new(L("已提交", "Committed"), nameof(HardwareMonitorViewModel.VirtualMemory), ItemId: "virtual-memory"),
-                new(L("内存插槽1温度", "Memory slot 1 temperature"), nameof(HardwareMonitorViewModel.MemorySlot1Temperature), ItemId: "slot1-temperature"),
-                new(L("内存插槽2温度", "Memory slot 2 temperature"), nameof(HardwareMonitorViewModel.MemorySlot2Temperature), ItemId: "slot2-temperature")
+                new(L("内存插槽1温度", "Memory slot 1 temperature"), nameof(HardwareMonitorViewModel.MemorySlot1Temperature), ItemId: "slot1-temperature", VisibilityProperty: nameof(HardwareMonitorViewModel.MemorySlot1TemperatureVisible)),
+                new(L("内存插槽2温度", "Memory slot 2 temperature"), nameof(HardwareMonitorViewModel.MemorySlot2Temperature), ItemId: "slot2-temperature", VisibilityProperty: nameof(HardwareMonitorViewModel.MemorySlot2TemperatureVisible))
             ],
             nameof(HardwareMonitorViewModel.StorageTemperatureMetrics),
             "disk-temperatures",

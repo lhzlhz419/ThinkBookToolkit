@@ -181,6 +181,7 @@ public sealed class MainWindow : Window
     private bool _fullSpeedUsesAlternativeMethod;
     private bool _fullSpeedSwitching;
     private bool _resumeFanControlAfterFullSpeed;
+    private (bool Manual, bool FullSpeed, bool BothZero)? _lastFanReadState;
     private bool _sleepTransitionPending;
     private bool _resumingAfterSleep;
     private bool _resumeFanControlAfterSleep;
@@ -1640,6 +1641,13 @@ public sealed class MainWindow : Window
             }
 
             _latestFanSnapshot = fans;
+            var readState = (_running, _fullSpeedEnabled, fans.Fan1Rpm == 0 && fans.Fan2Rpm == 0);
+            if (!_fullSpeedSwitching && _lastFanReadState != readState)
+            {
+                _lastFanReadState = readState;
+                ToolkitLog.Info($"Fan feedback: backend={_fanController.BackendName}, manual={_running}, fullSpeed={_fullSpeedEnabled}, " +
+                    $"RPM={fans.Fan1Rpm}/{fans.Fan2Rpm}, channels={string.Join(", ", fans.Limits.Values.Select(limit => $"0x{limit.Id:X8} ({limit.MinRpm}-{limit.MaxRpm})"))}.");
+            }
             UpdateFanRange(fans.Limits);
             _fan1Text.Text = $"{fans.Fan1Rpm} RPM";
             _fan2Text.Text = $"{fans.Fan2Rpm} RPM";
@@ -2474,6 +2482,7 @@ public sealed class MainWindow : Window
             }
 
             _statusText.Text = T("FullSpeedFailed") + ": " + ex.GetType().Name + ": " + ex.Message;
+            ToolkitLog.Error($"Fan full-speed switch failed: backend={_fanController.BackendName}, enable={enable}.", ex);
             if (_embeddedMode)
                 throw;
             ToolkitMessageBox.Show(this, ex.Message, T("FullSpeedFailed"), MessageBoxButton.OK, MessageBoxImage.Error);

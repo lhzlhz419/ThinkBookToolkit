@@ -104,18 +104,34 @@ internal static class IntelMmioPowerController
     private static IDisposable Open(out Mmio mmio, out ulong unit)
     {
         var msr = new Pawn(ToolkitStoragePaths.ResolveDependency("IntelMSR.bin"));
+        Pawn? mch = null;
         try
         {
             unit = msr.Execute("ioctl_read_msr", [0x606], 1)[0];
-            var mch = new Pawn(ToolkitStoragePaths.ResolveDependency("IntelMCHBAR.bin"));
+            mch = new Pawn(ToolkitStoragePaths.ResolveDependency("IntelMCHBAR.bin"));
             var baseAddress = mch.Execute("ioctl_get_mchbar_addr", [], 1)[0];
-            var reference = mch.Execute("ioctl_read_qword", [LimitOffset], 1)[0];
             mmio = new Mmio(baseAddress + LimitOffset);
-            if (mmio.Read() != reference) throw new IOException("MMIO verification against PawnIO failed.");
+            if (!VerifyLimits(() => mch.Execute("ioctl_read_qword", [LimitOffset], 1)[0], mmio.Read))
+                throw new IOException("MMIO verification against PawnIO failed.");
             return new Pair(msr, mch);
         }
-        catch { msr.Dispose(); throw; }
+        catch
+        {
+            mch?.Dispose();
+            msr.Dispose();
+            throw;
+        }
     }
+    internal static bool VerifyLimits(Func<ulong> readPawn, Func<ulong> readMmio)
+    {
+        var reference = readPawn();
+        if (readMmio() == reference) return true;
+        // Firmware can change the limits between samples. Retry only when
+        // PawnIO saw a change and require a stable match across both readers.
+        var updated = readPawn();
+        return updated != reference && readMmio() == updated && readPawn() == updated;
+    }
+
     private static BetaCpuPowerSnapshot Snapshot(Rapl s) => new(
         BetaCpuPowerKind.IntelMmio,
         new Dictionary<string, int> { ["pl1"] = (int)Math.Round(s.Pl1), ["pl2"] = (int)Math.Round(s.Pl2), ["turbo"] = (int)Math.Round(s.Time) });

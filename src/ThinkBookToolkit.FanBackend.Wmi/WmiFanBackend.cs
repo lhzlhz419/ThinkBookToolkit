@@ -1,6 +1,5 @@
 using System.Collections.Generic;
 using System.Management;
-using Microsoft.Win32;
 using ThinkBookToolkit.FanBackend;
 
 namespace ThinkBookToolkit.FanBackend.Wmi;
@@ -12,7 +11,7 @@ public sealed class WmiFanBackend : IFanBackend, IFanBackendCapabilityProbe
     private const uint Fan1Id = 0x04030001;
     private const uint Fan2Id = 0x04030002;
     private const uint XiaoXinFan2Id = 0x04030004;
-    private readonly bool _qlcn = IsXiaoXinQlcn();
+    private readonly bool _qlcn = XiaoXinQlcn.IsCurrent;
     private IReadOnlyDictionary<string, FanBackendRange>? _cachedLimits;
     private bool? _fan2Available;
 
@@ -22,29 +21,9 @@ public sealed class WmiFanBackend : IFanBackend, IFanBackendCapabilityProbe
             _fan2Available = false;
     }
 
-    // Both the application and the recovery worker construct this backend.
-    private static bool IsXiaoXinQlcn()
-    {
-        using var bios = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\BIOS");
-        var version = bios?.GetValue("BIOSVersion") as string;
-        var product = bios?.GetValue("SystemProductName") as string;
-        var family = bios?.GetValue("SystemFamily") as string;
-        return MatchesQlcn(version, product, family);
-    }
-
-    internal static bool MatchesQlcn(string? version, string? product, string? family)
-    {
-        static bool Model(string? value) =>
-            value?.Contains("XiaoXinPro 14 IAH10", StringComparison.OrdinalIgnoreCase) == true ||
-            value?.Contains("XiaoXinPro 14 IAX10", StringComparison.OrdinalIgnoreCase) == true;
-        return version?.StartsWith("QLCN", StringComparison.OrdinalIgnoreCase) == true &&
-            (product?.StartsWith("83JK", StringComparison.OrdinalIgnoreCase) == true ||
-             Model(family) || Model(product));
-    }
-
     public Version ApiVersion => FanBackendContract.CurrentVersion;
 
-    public string Name => "Lenovo WMI fan backend";
+    public string Name => _qlcn ? "Lenovo WMI fan backend (QLCN)" : "Lenovo WMI fan backend";
 
     public string Transport => "WMI";
 
@@ -60,7 +39,10 @@ public sealed class WmiFanBackend : IFanBackend, IFanBackendCapabilityProbe
         FanTargetZeroBehavior.ReleaseFanToFirmwareControl,
         _qlcn ? FanAutomaticControlRestoreMechanism.DedicatedBackendOperation : FanAutomaticControlRestoreMechanism.WriteZeroToBothTargets,
         _qlcn ? "QLCN: write 0 once to FAN1 to release both fans" : "Lenovo WMI SetFeatureValue: write 0 to FAN1 and FAN2",
-        new(
+        _qlcn ? new(
+            FanFullSpeedControlMechanism.DedicatedBackendOperation,
+            $"QLCN: apply {XiaoXinQlcn.MaximumRpm} RPM to channels 1 and 4",
+            "QLCN: release both fans through channel 1") : new(
             FanFullSpeedControlMechanism.FeatureToggle,
             "Lenovo WMI SetFeatureValue(0x04020000, 1)",
             "Lenovo WMI SetFeatureValue(0x04020000, 0)"));
@@ -124,7 +106,7 @@ public sealed class WmiFanBackend : IFanBackend, IFanBackendCapabilityProbe
     internal static void ApplyQlcnTargets(int fan1Rpm, int fan2Rpm, Action<uint, int> write)
     {
         // WMAE divides nonzero RPM by 100 into an 8-bit EC argument.
-        if (fan1Rpm is < 0 or > 25599 || fan2Rpm is < 0 or > 25599 ||
+        if (fan1Rpm is < 0 or > XiaoXinQlcn.MaximumRpm || fan2Rpm is < 0 or > XiaoXinQlcn.MaximumRpm ||
             fan1Rpm is > 0 and < 100 || fan2Rpm is > 0 and < 100)
             throw new ArgumentOutOfRangeException("RPM");
         try
@@ -146,23 +128,53 @@ public sealed class WmiFanBackend : IFanBackend, IFanBackendCapabilityProbe
 
     public void SetFullSpeed(bool enabled)
     {
+        if (_qlcn)
+        {
+            if (!enabled)
+            {
+                RestoreAuto();
+                return;
+            }
+
+            var limits = _cachedLimits ??= ReadFanLimits();
+            Apply(limits["fan1"].MaxRpm, limits["fan2"].MaxRpm);
+            return;
+        }
         using var other = GetActiveOtherMethod();
         SetFeatureValue(other, FullSpeedId, enabled ? 1 : 0);
+    }
+
+    internal static IReadOnlyDictionary<string, FanBackendRange> QlcnLimits(int[] ids, int[] mins)
+    {
+        if (ids is not [1, 4, ..] || mins.Length < 2 ||
+            mins[0] is < 0 or >= XiaoXinQlcn.MaximumRpm || mins[1] is < 0 or >= XiaoXinQlcn.MaximumRpm)
+            throw new InvalidOperationException("Unexpected QLCN fan range table (expected fan IDs 1 and 4 with valid minimum speeds).");
+        return new Dictionary<string, FanBackendRange>
+        {
+            ["fan1"] = new("fan1", Fan1Id, mins[0], XiaoXinQlcn.MaximumRpm),
+            ["fan2"] = new("fan2", XiaoXinFan2Id, mins[1], XiaoXinQlcn.MaximumRpm)
+        };
     }
 
     public bool TryProbeFullSpeedControl(out string detail)
     {
         try
         {
+            if (_qlcn)
+            {
+                _cachedLimits ??= ReadFanLimits();
+                detail = $"QLCN: channels 1 and 4 support paired targets up to {XiaoXinQlcn.MaximumRpm} RPM.";
+                return true;
+            }
             using var other = GetActiveOtherMethod();
             _ = ReadFeatureValue(other, FullSpeedId);
-            detail = _qlcn ? "QLCN: 0x04020000 writes FFON; its getter always returns zero."
-                : "Lenovo WMI full-speed feature 0x04020000 is readable.";
+            detail = "Lenovo WMI full-speed feature 0x04020000 is readable.";
             return true;
         }
         catch (Exception ex)
         {
-            detail = "Lenovo WMI full-speed feature 0x04020000 is unavailable: " +
+            detail = (_qlcn ? "QLCN maximum fan speeds are unavailable: " :
+                "Lenovo WMI full-speed feature 0x04020000 is unavailable: ") +
                      DescribeException(ex);
             return false;
         }
@@ -198,10 +210,9 @@ public sealed class WmiFanBackend : IFanBackend, IFanBackendCapabilityProbe
 
                 var ids = ToIntArray(item["FanId"]);
                 var mins = ToIntArray(item["FanMinSpeed"]);
+                if (_qlcn)
+                    return QlcnLimits(ids, mins);
                 var maxes = ToIntArray(item["FanMaxSpeed"]);
-                if (_qlcn && (ids.Length < 2 || ids[0] != 1 || ids[1] != 4 ||
-                    mins.Length < 2 || maxes.Length < 2))
-                    throw new InvalidOperationException("Unexpected QLCN fan range table (expected fan IDs 1 and 4).");
                 if (ids.Length < 1 || mins.Length < 1 || maxes.Length < 1)
                     break;
 
@@ -214,7 +225,7 @@ public sealed class WmiFanBackend : IFanBackend, IFanBackendCapabilityProbe
                 {
                     result["fan2"] = new(
                         "fan2",
-                        _qlcn ? XiaoXinFan2Id : Fan2Id,
+                        Fan2Id,
                         mins[1],
                         maxes[1]);
                 }

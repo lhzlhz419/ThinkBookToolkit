@@ -9,6 +9,13 @@ internal static class PowerLockReadbackTests
 {
     internal static void Run()
     {
+        var changed = new Queue<ulong>([20, 45, 45]);
+        var unstable = new Queue<ulong>([20, 45, 65]);
+        Check(IntelMmioPowerController.VerifyLimits(() => 20, () => 20) &&
+              IntelMmioPowerController.VerifyLimits(changed.Dequeue, () => 45) &&
+              !IntelMmioPowerController.VerifyLimits(unstable.Dequeue, () => 45) &&
+              !IntelMmioPowerController.VerifyLimits(() => 20, () => 45),
+            "MMIO verification must require a matching value after a firmware transition.");
         var previous = PowerSettingsController.CurrentProfile;
         PowerSettingsController.SetProfileForTesting(PowerSettingsController.ResolveProfile("ThinkBook 16p G6 IAX"));
         try

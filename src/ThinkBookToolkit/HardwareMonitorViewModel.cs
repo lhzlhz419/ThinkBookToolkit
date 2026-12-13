@@ -51,6 +51,10 @@ internal class HardwareMonitorViewModel : ToolkitViewModelBase
     public string CpuPower => Power(_snapshot.Temperatures?.CpuPowerW);
 
     public string GpuModel => Model(_snapshot.Temperatures?.GpuName);
+    public bool DedicatedGpuMetricsVisible => _snapshot.ShowDiscreteGpuControls &&
+        !HardwareAccelerationManager.IsIntegratedAdapter(_snapshot.Temperatures?.GpuName ?? "");
+    public bool GpuCoreTemperatureVisible => DedicatedGpuMetricsVisible ||
+        _snapshot.Temperatures?.GpuTempC is not null || HasOverride(nameof(GpuCoreTemperature));
     public string GpuUtilization => Percent(_snapshot.Temperatures?.GpuLoadPercent);
     public string GpuMemoryUtilization => Percent(_snapshot.Temperatures?.GpuMemoryLoadPercent);
     public string GpuCoreFrequency => Frequency(_snapshot.Temperatures?.GpuCoreClockMhz);
@@ -87,11 +91,16 @@ internal class HardwareMonitorViewModel : ToolkitViewModelBase
         _snapshot.Temperatures?.VirtualMemoryTotalGb);
     public string MemorySlot1Temperature => MemorySlotTemperature(0);
     public string MemorySlot2Temperature => MemorySlotTemperature(1);
+    public bool MemorySlot1TemperatureVisible => _snapshot.Temperatures?.MemorySlotTemperature(0) is not null ||
+        HasOverride(nameof(MemorySlot1Temperature));
+    public bool MemorySlot2TemperatureVisible => _snapshot.Temperatures?.MemorySlotTemperature(1) is not null ||
+        HasOverride(nameof(MemorySlot2Temperature));
+    private bool HasMemoryTemperature => _snapshot.Temperatures?.MemorySlotTemperaturesC.Any(value => value.HasValue) == true;
+    private bool HasOverride(string property) => PluginSensorBinding.Format(Runtime.Plugins, property, "") != "";
     public string MemoryUtilization => MemoryUtilizationValue(
         _snapshot.Temperatures?.PhysicalMemoryUsedGb,
         _snapshot.Temperatures?.PhysicalMemoryTotalGb);
-    public string MemoryAverageTemperature => AverageTemperature(
-        _snapshot.Temperatures?.MemorySlotTemperaturesC);
+    public string MemoryAverageTemperature => Temperature(_snapshot.Temperatures?.MemorySlotTemperaturesC.Average());
     public IReadOnlyList<HardwareMonitorMetric> StorageMetrics =>
         BuildStorageMetrics(_snapshot.Temperatures);
     public IReadOnlyList<HardwareMonitorMetric> StorageTemperatureMetrics =>
@@ -108,8 +117,13 @@ internal class HardwareMonitorViewModel : ToolkitViewModelBase
         (Show(OverviewCardIds.Cpu, "temperature"), PluginSensorBinding.Format(Runtime.Plugins, nameof(CpuTemperature), CpuTemperature)),
         (Show(OverviewCardIds.Cpu, "power"), PluginSensorBinding.Format(Runtime.Plugins, nameof(CpuPower), CpuPower)));
     public string CompactGpu => CompactValues(
-        (Show(OverviewCardIds.Gpu, "core-temperature"), PluginSensorBinding.Format(Runtime.Plugins, nameof(GpuCoreTemperature), GpuCoreTemperature)),
+        (GpuCoreTemperatureVisible && Show(OverviewCardIds.Gpu, "core-temperature"), PluginSensorBinding.Format(Runtime.Plugins, nameof(GpuCoreTemperature), GpuCoreTemperature)),
         (Show(OverviewCardIds.Gpu, "power"), PluginSensorBinding.Format(Runtime.Plugins, nameof(GpuPower), GpuPower)));
+    public string CompactGpuDetail => CompactValues([
+        (GpuCoreTemperatureVisible && Show(OverviewCardIds.Gpu, "core-temperature"), Runtime.L("温度", "Temperature")),
+        (Show(OverviewCardIds.Gpu, "power"), Runtime.L("功耗", "Power"))], " / ");
+    public bool CompactGpuVisible => GpuCoreTemperatureVisible && Show(OverviewCardIds.Gpu, "core-temperature") ||
+        Show(OverviewCardIds.Gpu, "power");
     public string CompactBattery => CompactValues(
         (Show(OverviewCardIds.Battery, "charge"), BatteryCharge),
         (Show(OverviewCardIds.Battery, "capacity"), BatteryCapacity),
@@ -118,7 +132,12 @@ internal class HardwareMonitorViewModel : ToolkitViewModelBase
             PluginSensorBinding.Format(Runtime.Plugins, nameof(BatteryPower), BatteryPower)));
     public string CompactMemory => CompactValues(
         (Show(OverviewCardIds.MemoryStorage, "utilization"), MemoryUtilization),
-        (Show(OverviewCardIds.MemoryStorage, "average-temperature"), MemoryAverageTemperature));
+        (HasMemoryTemperature && Show(OverviewCardIds.MemoryStorage, "average-temperature"), MemoryAverageTemperature));
+    public string CompactMemoryDetail => CompactValues([
+        (Show(OverviewCardIds.MemoryStorage, "utilization"), Runtime.L("利用率", "Utilization")),
+        (HasMemoryTemperature && Show(OverviewCardIds.MemoryStorage, "average-temperature"), Runtime.L("温度", "Temperature"))], " / ");
+    public bool CompactMemoryVisible => Show(OverviewCardIds.MemoryStorage, "utilization") ||
+        HasMemoryTemperature && Show(OverviewCardIds.MemoryStorage, "average-temperature");
     public string CompactFans
     {
         get
@@ -390,20 +409,14 @@ internal class HardwareMonitorViewModel : ToolkitViewModelBase
 
     private string MemorySlotTemperature(int index)
     {
-        var values = _snapshot.Temperatures?.MemorySlotTemperaturesC;
-        return values is not null && index * 6 < values.Count
-            ? Temperature(values[index * 6])
+        return _snapshot.Temperatures?.MemorySlotTemperature(index) is { } value
+            ? Temperature(value)
             : "-";
     }
 
     private static string MemoryUtilizationValue(double? used, double? total) =>
         used.HasValue && total is > 0
             ? $"{Math.Clamp(used.Value * 100 / total.Value, 0, 100):0.0}%"
-            : "--";
-
-    private static string AverageTemperature(IReadOnlyList<double>? values) =>
-        values is { Count: > 0 }
-            ? $"{values.Average():0.0} °C"
             : "--";
 
     private IReadOnlyList<HardwareMonitorMetric> BuildStorageMetrics(
