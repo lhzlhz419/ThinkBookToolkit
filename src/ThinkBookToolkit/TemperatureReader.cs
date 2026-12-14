@@ -246,8 +246,6 @@ public sealed class TemperatureReader : IDisposable
             ToolkitLog.Info($"Readable memory temperature channels: {_memoryTemperatureCount}.");
         }
 
-        // 硬盘温度与健康度由同一个 DiskInfoToolkit 设备对象、
-        // 在同一次 RefreshVolatileData() 后读取，不再创建第二个 LHM Computer。
         var storage = ReadStorageSafely();
 
         var cpuPower = PickPower(cpuSensors, ["cpu package", "package"]);

@@ -7,6 +7,8 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using DiskInfoToolkit;
+using DiskInfoToolkit.Pnp;
 using ThinkBookToolkit;
 
 namespace ThinkBookToolkit.UiSmokeTests;
@@ -15,6 +17,7 @@ internal static class StoragePolicyTests
 {
     internal static void Run()
     {
+        VerifyInternalDiskSelection();
         Check(new AppSettings().LogRetentionDays == 7 && new SensorRecordingSettings().RetentionDays == 0,
             "Storage retention defaults are incorrect.");
         Check(FileRetentionPolicy.Days.SequenceEqual(new[] { 1, 2, 3, 5, 7, 14, 30, 60, 0 }),
@@ -113,6 +116,57 @@ internal static class StoragePolicyTests
             encoder.Save(image);
         }
         finally { folders.Close(); sensors.Close(); page.Dispose(); }
+    }
+
+    private static void VerifyInternalDiskSelection()
+    {
+        var disk = new PnpDiskNode
+        {
+            DevicePath = @"\\?\scsi#disk#test",
+            DeviceInstanceID = @"SCSI\Disk&Ven_NVMe&Prod_Test",
+            ParentInstanceID = @"PCI\VEN_8086&DEV_1234",
+            ParentClass = "SCSIAdapter",
+            ParentService = "stornvme"
+        };
+        var drive = new InternalDiskInventory.Link(disk.DeviceInstanceID, 1, 0x60, false, false);
+        var controller = new InternalDiskInventory.Link(disk.ParentInstanceID, 1, 0, false, false);
+        var bridge = controller with { InstanceId = @"PCI\BRIDGE" };
+        var root = controller with { InstanceId = @"ACPI\PNP0A08" };
+        bool Eligible(params InternalDiskInventory.Link[] path) => InternalDiskInventory.IsFixedPath(disk, path);
+        Check(Eligible(drive, controller, bridge, root), "Internal PCIe NVMe was excluded.");
+        Check(!Eligible(drive, controller, bridge with { Tunneled = true }, root) &&
+              !Eligible(drive, controller, bridge with { Capabilities = 4 }, root) &&
+              !Eligible(drive, controller with { SafeRemovalRequired = true }, root) &&
+              !Eligible(drive with { RemovalPolicy = 2 }, controller, root) &&
+              !Eligible(drive with { RemovalPolicy = 3 }, controller, root),
+            "A hot-pluggable or tunneled device was treated as fixed NVMe.");
+        Check(!Eligible(drive, controller with { InstanceId = @"USB\VID_1234" }, bridge, root) &&
+              !Eligible(drive, controller with { InstanceId = @"ROOT\VHDMP" }) &&
+              !Eligible(drive, controller with { RemovalPolicy = null }, root) &&
+              !Eligible(drive, controller), "Unknown, virtual or USB ancestry reached disk probing.");
+        foreach (var service in new[] { "UASPStor", "USBSTOR", "sdstor", "rtsuer" })
+        {
+            disk.ParentService = service;
+            Check(!Eligible(drive, controller, root), $"External controller {service} reached disk probing.");
+        }
+        disk.ParentService = "iaStorVD";
+        var vmd = InternalDiskInventory.CreateDevice(disk, StorageBusType.RAID);
+        Check(Eligible(drive, controller, root) && vmd.Controller.Family == StorageControllerFamily.IntelRst &&
+              vmd.DevicePath == disk.DevicePath, "Internal VMD disk lost its controller or interface path.");
+        disk.ParentService = "storahci";
+        Check(Eligible(drive, controller, root) &&
+              InternalDiskInventory.CreateDevice(disk, StorageBusType.Sata).Controller.Family == StorageControllerFamily.Ahci,
+            "Internal SATA disk was excluded.");
+        Check(InternalDiskInventory.TryGetInternalBus(StorageBusType.Nvme, StorageBusType.Unknown, false, out _) &&
+              InternalDiskInventory.TryGetInternalBus(StorageBusType.Unknown, StorageBusType.RAID, false, out var bus) &&
+              bus == StorageBusType.RAID &&
+              !InternalDiskInventory.TryGetInternalBus(StorageBusType.Scsi, StorageBusType.Usb, false, out _) &&
+              !InternalDiskInventory.TryGetInternalBus(StorageBusType.Sata, StorageBusType.Sata, true, out _),
+            "Internal bus selection ignored removable media or the controller bus.");
+        foreach (var external in new[] { StorageBusType.Usb, StorageBusType.Sd, StorageBusType.Mmc,
+                     StorageBusType.Virtual, StorageBusType.FileBackedVirtual, StorageBusType.ISCSI, StorageBusType.Unknown })
+            Check(!InternalDiskInventory.TryGetInternalBus(external, StorageBusType.Unknown, false, out _),
+                $"Unsupported bus {external} reached SMART sampling.");
     }
 
     private static T Field<T>(object instance, string name) => (T)instance.GetType()

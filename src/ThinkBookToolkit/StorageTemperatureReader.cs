@@ -2,7 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Linq;
+using System.Threading;
 using DiskInfoToolkit;
 
 namespace ThinkBookToolkit;
@@ -13,10 +13,13 @@ internal sealed class StorageTemperatureReader
     private const int NvmePercentageUsedOffset = 5;
     private const int NvmeTemperatureSensorOffset = 200;
     private readonly IReadOnlyList<StorageDevice> _devices;
+    private IReadOnlyList<StorageTemperatureSnapshot>? _firstSample;
 
     private StorageTemperatureReader(IReadOnlyList<StorageDevice> devices)
     {
         _devices = devices;
+        // Keep the initial SMART probe on the background initialization task.
+        _firstSample = Sample();
     }
 
     public static StorageTemperatureReader? TryCreate()
@@ -24,15 +27,12 @@ internal sealed class StorageTemperatureReader
         var stopwatch = Stopwatch.StartNew();
         try
         {
-            var devices = Storage.GetDisks()
-                .Where(device => !device.IsFiltered)
-                .ToArray();
+            var devices = InternalDiskInventory.Enumerate();
+            var reader = devices.Count > 0 ? new StorageTemperatureReader(devices) : null;
             ToolkitLog.Info(
-                $"Storage telemetry initialized with {devices.Length} device(s) " +
+                $"Storage telemetry initialized with {devices.Count} internal disk(s) " +
                 $"in {stopwatch.Elapsed.TotalMilliseconds:0} ms.");
-            return devices.Length > 0
-                ? new StorageTemperatureReader(devices)
-                : null;
+            return reader;
         }
         catch (Exception ex)
         {
@@ -43,7 +43,10 @@ internal sealed class StorageTemperatureReader
         }
     }
 
-    public IReadOnlyList<StorageTemperatureSnapshot> Read()
+    public IReadOnlyList<StorageTemperatureSnapshot> Read() =>
+        Interlocked.Exchange(ref _firstSample, null) ?? Sample();
+
+    private IReadOnlyList<StorageTemperatureSnapshot> Sample()
     {
         var result = new List<StorageTemperatureSnapshot>(_devices.Count);
 
@@ -54,8 +57,8 @@ internal sealed class StorageTemperatureReader
 
             try
             {
-                // 一次刷新后，同时读取温度和健康度。
-                Storage.RefreshVolatileData(device);
+                // RefreshVolatileData also opens every drive letter to map partitions.
+                Storage.Refresh(device, refreshProbeData: true, refreshPartitions: false, refreshSmartData: true);
 
                 temperatures = ReadTemperatures(device);
                 healthPercent = ReadHealthPercent(device);

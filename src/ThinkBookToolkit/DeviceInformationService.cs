@@ -180,35 +180,42 @@ internal static class DeviceInformationService
 
     private static IReadOnlyList<PartitionInfo> ReadPartitions()
     {
+        var disks = InternalDiskInventory.Enumerate()
+            .Where(disk => disk.StorageDeviceNumber.HasValue)
+            .DistinctBy(disk => disk.StorageDeviceNumber)
+            .ToDictionary(disk => disk.StorageDeviceNumber!.Value, disk => disk.DisplayName);
+        if (disks.Count == 0) return [];
+
+        // Resolve letters from the selected physical disks before touching any volume.
+        var filter = string.Join(" OR ", disks.Keys.Select(number => $"DiskNumber = {number}"));
+        using var searcher = new ManagementObjectSearcher(@"root\Microsoft\Windows\Storage",
+            $"SELECT DiskNumber, DriveLetter FROM MSFT_Partition WHERE {filter}");
+        using var partitions = searcher.Get();
         var result = new List<PartitionInfo>();
-        foreach (var drive in DriveInfo.GetDrives().Where(d => d.DriveType == DriveType.Fixed && d.IsReady))
+        foreach (ManagementObject partition in partitions)
         {
-            var disk = "";
-            try
+            using (partition)
             {
-                var logicalId = drive.Name.TrimEnd('\\').Replace("'", "''");
-                using var partitions = new ManagementObjectSearcher($"ASSOCIATORS OF {{Win32_LogicalDisk.DeviceID='{logicalId}'}} WHERE AssocClass=Win32_LogicalDiskToPartition").Get();
-                foreach (ManagementObject partition in partitions)
+                if (partition["DiskNumber"] is not uint number || !disks.TryGetValue(number, out var model) ||
+                    partition["DriveLetter"] is not { } letterValue)
+                    continue;
+                var letter = Convert.ToChar(letterValue);
+                if (!char.IsAsciiLetter(letter)) continue;
+                try
                 {
-                    var partitionId = Clean(partition["DeviceID"]).Replace("'", "''");
-                    using var disks = new ManagementObjectSearcher($"ASSOCIATORS OF {{Win32_DiskPartition.DeviceID='{partitionId}'}} WHERE AssocClass=Win32_DiskDriveToDiskPartition").Get();
-                    foreach (ManagementObject physical in disks)
-                    {
-                        disk = Clean(physical["Model"]);
-                        break;
-                    }
-                    if (!string.IsNullOrWhiteSpace(disk)) break;
+                    var drive = new DriveInfo($"{letter}:\\");
+                    if (drive.DriveType != DriveType.Fixed || !drive.IsReady) continue;
+                    var total = drive.TotalSize;
+                    result.Add(new($"{letter}:", drive.VolumeLabel, (ulong)(total - drive.AvailableFreeSpace),
+                        (ulong)total, model));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    ToolkitLog.Warning($"Cannot read internal partition {letter}: {ex.Message}");
                 }
             }
-            catch { }
-            result.Add(new(
-                drive.Name.TrimEnd('\\'),
-                drive.VolumeLabel,
-                (ulong)(drive.TotalSize - drive.AvailableFreeSpace),
-                (ulong)drive.TotalSize,
-                disk));
         }
-        return result;
+        return result.OrderBy(partition => partition.Name, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     private static IReadOnlyList<DisplayInfo> ReadDisplays()
