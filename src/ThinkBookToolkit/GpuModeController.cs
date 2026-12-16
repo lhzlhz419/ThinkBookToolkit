@@ -49,10 +49,55 @@ internal static class GpuModeController
     private const uint GpuModeFunctionId = 3;
     private const uint ExitDiscreteValue = 2;
 
-    public static GpuModeState ReadState()
+    // Cache only firmware routing. GameZone state stays live in switchable mode.
+    private static readonly ModeReader Reader = new(ReadCapabilities, GetGraphicsDevice, ReadLiveState);
+
+    public static GpuModeState ReadState() => Reader.Read();
+    public static GpuModeState ReadFreshState() => Reader.Read(refreshConfiguration: true);
+
+    internal sealed class ModeReader(
+        Func<GpuModeCapabilities> readCapabilities,
+        Func<string> readGraphicsDevice,
+        Func<GpuModeCapabilities, string, GpuModeState> readLive)
     {
-        var capabilities = ReadCapabilities();
-        var graphicsDevice = GetGraphicsDevice();
+        private readonly object _sync = new();
+        private GpuModeCapabilities? _capabilities;
+        private string _graphicsDevice = "";
+
+        internal GpuModeState Read(bool refreshConfiguration = false)
+        {
+            lock (_sync)
+            {
+                if (_capabilities is not null && !refreshConfiguration)
+                    return readLive(_capabilities, _graphicsDevice);
+
+                var capabilities = readCapabilities();
+                var graphicsDevice = readGraphicsDevice();
+                // A missing provider during resume must not turn a previously
+                // confirmed direct configuration into a switchable one.
+                if (_graphicsDevice.Length != 0 && graphicsDevice.Length == 0)
+                    throw new InvalidOperationException("GraphicsDevice could not be verified.");
+
+                // A failed live GameZone read must not force another BIOS scan.
+                _capabilities = capabilities;
+                _graphicsDevice = graphicsDevice;
+                return readLive(capabilities, graphicsDevice);
+            }
+        }
+
+        internal GpuModeApplyResult Change(Func<GpuModeCapabilities, GpuModeApplyResult> apply)
+        {
+            lock (_sync)
+            {
+                // A partially completed switch also needs a fresh readback.
+                _capabilities = null;
+                return apply(readCapabilities());
+            }
+        }
+    }
+
+    private static GpuModeState ReadLiveState(GpuModeCapabilities capabilities, string graphicsDevice)
+    {
         if (IsIntegratedDirectValue(graphicsDevice))
             return new(GpuWorkingMode.IntegratedDirect,
                 capabilities.SupportedModes, true, capabilities.Protocol);
@@ -81,16 +126,16 @@ internal static class GpuModeController
     public static GpuModeApplyResult SetModeFromEffectiveState(
         GpuWorkingMode effectiveMode,
         bool effectiveUsesDirectGraphicsConfiguration,
-        GpuWorkingMode target)
+        GpuWorkingMode target) => Reader.Change(capabilities =>
     {
-        var targetUsesDirectGraphicsConfiguration =
-            UsesDirectGraphicsConfiguration(target);
+        var targetUsesDirectGraphicsConfiguration = target == GpuWorkingMode.IntegratedDirect ||
+            target == GpuWorkingMode.Discrete && capabilities.SupportsDiscreteDirect;
         var requiresRestart = GpuModeRestartState.RequiresRestart(
             effectiveMode,
             effectiveUsesDirectGraphicsConfiguration,
             target,
             targetUsesDirectGraphicsConfiguration);
-        var result = SetMode(target);
+        var result = SetModeCore(target, capabilities);
         if (ShouldCancelPendingDirectChange(
                 requiresRestart,
                 result.RequiresRestart,
@@ -102,7 +147,7 @@ internal static class GpuModeController
                 if (IsDirectGraphicsConfiguration(GetGraphicsDevice()))
                     continue;
 
-                var childResult = SetMode(target);
+                var childResult = SetModeCore(target, ReadCapabilities());
                 if (childResult.RequiresRestart)
                     throw new InvalidOperationException(
                         "The switchable-graphics mode could not be restored " +
@@ -120,7 +165,7 @@ internal static class GpuModeController
         {
             RequiresRestart = requiresRestart || result.RequiresRestart
         };
-    }
+    });
 
     internal static bool ShouldCancelPendingDirectChange(
         bool transitionRequiresRestart,
@@ -129,9 +174,11 @@ internal static class GpuModeController
         !transitionRequiresRestart && configurationWriteRequiresRestart &&
         !targetUsesDirectGraphicsConfiguration;
 
-    public static GpuModeApplyResult SetMode(GpuWorkingMode target)
+    public static GpuModeApplyResult SetMode(GpuWorkingMode target) =>
+        Reader.Change(capabilities => SetModeCore(target, capabilities));
+
+    private static GpuModeApplyResult SetModeCore(GpuWorkingMode target, GpuModeCapabilities capabilities)
     {
-        var capabilities = ReadCapabilities();
         if (!capabilities.SupportedModes.Contains(target))
             throw new NotSupportedException(
                 $"GPU working mode {target} is not supported.");
@@ -361,14 +408,6 @@ internal static class GpuModeController
         }
     }
 
-    private static bool UsesDirectGraphicsConfiguration(GpuWorkingMode mode)
-    {
-        var capabilities = ReadCapabilities();
-        return mode == GpuWorkingMode.IntegratedDirect ||
-               mode == GpuWorkingMode.Discrete &&
-               capabilities.SupportsDiscreteDirect;
-    }
-
     private static bool IsIntegratedDirectValue(string value) =>
         value.Equals(UmaGraphics, StringComparison.OrdinalIgnoreCase) ||
         value.Equals(IntegratedGraphics, StringComparison.OrdinalIgnoreCase);
@@ -514,8 +553,10 @@ internal static class GpuModeController
         try
         {
             using var searcher = new ManagementObjectSearcher(
-                @"root\WMI", "SELECT * FROM Lenovo_BiosSetting");
-            foreach (ManagementObject item in searcher.Get())
+                @"root\WMI", "SELECT CurrentSetting FROM Lenovo_BiosSetting");
+            searcher.Options.Timeout = TimeSpan.FromSeconds(3);
+            using var settings = searcher.Get();
+            foreach (ManagementObject item in settings)
             {
                 using (item)
                 {
@@ -524,8 +565,7 @@ internal static class GpuModeController
                             GraphicsDevice + ",",
                             StringComparison.OrdinalIgnoreCase))
                         continue;
-                    return current.Split(',').ElementAtOrDefault(1) ??
-                           string.Empty;
+                    return current.Split(',')[1].Split(';')[0].Trim();
                 }
             }
         }
@@ -563,7 +603,7 @@ internal static class GpuModeController
                 $"{operation} was rejected: {result}.");
     }
 
-    private sealed record GpuModeCapabilities(
+    internal sealed record GpuModeCapabilities(
         GpuControlProtocol Protocol,
         uint BiosCapabilityData,
         bool SupportsGSync,

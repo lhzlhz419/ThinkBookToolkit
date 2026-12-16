@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Management;
+using System.Diagnostics;
 
 namespace ThinkBookToolkit;
 
@@ -10,6 +10,10 @@ internal sealed record GpuDevicePresenceSnapshot(
     IReadOnlyList<string> ActiveNames,
     bool Reliable)
 {
+    internal IReadOnlyList<string> ActiveInstanceIds { get; init; } = [];
+    internal IReadOnlyList<string> PresentNames { get; init; } = [];
+    internal bool HasNvidiaDevice { get; init; }
+
     public bool IsActive(string gpuName)
     {
         if (string.IsNullOrWhiteSpace(gpuName))
@@ -30,70 +34,61 @@ internal sealed record GpuDevicePresenceSnapshot(
 internal static class GpuDevicePresenceDetector
 {
     private static readonly object Sync = new();
-    private static DateTimeOffset _lastRefresh;
-    private static string[] _activeNames = [];
-    private static string _signature = string.Empty;
-    private static bool _hasSuccessfulSnapshot;
+    private static long _revision = -1;
+    private static long _lastRefresh;
+    private static GpuDevicePresenceSnapshot _snapshot = new(0, [], false);
 
-    public static int Generation { get; private set; }
+    public static bool IsActive(string gpuName) => Capture().IsActive(gpuName);
 
-    public static bool IsActive(string gpuName)
-    {
-        return Capture().IsActive(gpuName);
-    }
-
-    public static GpuDevicePresenceSnapshot Capture()
-    {
-        RefreshIfNeeded();
-        lock (Sync)
-        {
-            return new GpuDevicePresenceSnapshot(
-                Generation,
-                _hasSuccessfulSnapshot ? _activeNames.ToArray() : [],
-                _hasSuccessfulSnapshot);
-        }
-    }
-
-    private static void RefreshIfNeeded()
+    public static GpuDevicePresenceSnapshot Capture(bool force = false)
     {
         lock (Sync)
         {
-            if (DateTimeOffset.UtcNow - _lastRefresh < TimeSpan.FromSeconds(1))
-                return;
-            _lastRefresh = DateTimeOffset.UtcNow;
+            var revision = GraphicsDeviceNodes.Revision;
+            var interval = GraphicsDeviceNodes.Watching && _snapshot.Reliable ? 5 : 1;
+            if (!force && revision == _revision &&
+                Stopwatch.GetElapsedTime(_lastRefresh) < TimeSpan.FromSeconds(interval))
+                return _snapshot;
+
+            _lastRefresh = Stopwatch.GetTimestamp();
+            _revision = revision;
             try
             {
-                using var searcher = new ManagementObjectSearcher(
-                    "SELECT Name, ConfigManagerErrorCode FROM Win32_VideoController");
                 var names = new List<string>();
-                foreach (ManagementObject item in searcher.Get())
+                var presentNames = new List<string>();
+                var ids = new List<string>();
+                var nvidia = false;
+                foreach (var id in GraphicsDeviceNodes.DisplayIds())
                 {
-                    var errorCode = Convert.ToUInt32(
-                        item["ConfigManagerErrorCode"] ?? 0u);
-                    var name = item["Name"]?.ToString();
-                    if (errorCode == 0 && !string.IsNullOrWhiteSpace(name))
-                        names.Add(name);
+                    if (!GraphicsDeviceNodes.TryLocate(id, out var node, out var problem)) continue;
+                    var name = GraphicsDeviceNodes.DisplayName(node);
+                    if (name.Length > 0) presentNames.Add(name);
+                    nvidia |= id.Contains("VEN_10DE", StringComparison.OrdinalIgnoreCase) ||
+                              name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase);
+                    if (problem != 0) continue;
+                    ids.Add(id);
+                    if (name.Length > 0) names.Add(name);
                 }
                 names.Sort(StringComparer.OrdinalIgnoreCase);
-                _hasSuccessfulSnapshot = true;
-                var signature = string.Join("|", names);
-                if (!string.Equals(signature, _signature, StringComparison.Ordinal))
+                ids.Sort(StringComparer.OrdinalIgnoreCase);
+                var changed = !_snapshot.ActiveInstanceIds.SequenceEqual(ids, StringComparer.OrdinalIgnoreCase) ||
+                              !_snapshot.ActiveNames.SequenceEqual(names, StringComparer.OrdinalIgnoreCase);
+                _snapshot = new(_snapshot.Generation + (changed ? 1 : 0), names.ToArray(), true)
                 {
-                    _signature = signature;
-                    _activeNames = names.ToArray();
-                    Generation++;
-                    ToolkitLog.Info(
-                        "Active display adapters changed: " +
-                        (_activeNames.Length == 0
-                            ? "none detected"
-                            : string.Join(", ", _activeNames)));
-                }
+                    ActiveInstanceIds = ids.ToArray(),
+                    PresentNames = presentNames.ToArray(),
+                    HasNvidiaDevice = nvidia
+                };
+                if (changed)
+                    ToolkitLog.Info("Active display adapters changed: " +
+                        (names.Count == 0 ? "none detected" : string.Join(", ", names)));
             }
             catch (Exception ex)
             {
-                ToolkitLog.Warning(
-                    "Display-adapter presence check failed: " + ex.Message);
+                _snapshot = _snapshot with { Reliable = false };
+                ToolkitLog.Warning("Display-adapter presence check failed: " + ex.Message);
             }
+            return _snapshot;
         }
     }
 

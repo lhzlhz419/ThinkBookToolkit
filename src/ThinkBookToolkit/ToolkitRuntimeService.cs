@@ -92,6 +92,11 @@ internal sealed class ToolkitRuntimeService : IDisposable
     private readonly DispatcherTimer _pollTimer = new();
     private readonly DispatcherTimer _powerSettingsLockTimer = new();
     private readonly SemaphoreSlim _powerSettingsGate = new(1, 1);
+    private readonly PowerReadbackCache _powerReadback = new(TimeProvider.System);
+    private readonly SemaphoreSlim _gpuModeGate = new(1, 1);
+    private readonly FirmwareRefreshPolicy _firmwareChecks = new(TimeProvider.System);
+    private GraphicsDeviceNodes? _deviceNotifications;
+    private bool _forceRefreshPending;
     private readonly QuietPerformanceController _quietPerformance = new();
     private long _powerLockRevision;
     private readonly SemaphoreSlim _temperatureReadGate = new(1, 1);
@@ -1038,6 +1043,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
             previousStage = elapsed;
         }
 
+        _deviceNotifications ??= new GraphicsDeviceNodes();
         var macroHookError = _macroService.Start();
         if (!string.IsNullOrWhiteSpace(macroHookError))
         {
@@ -1066,7 +1072,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
 
         // This must run before MainWindow raises Loaded: the embedded fan
         // runtime creates its TemperatureReader from that event.
-        await RefreshHybridGpuProtectionAsync(forceGpuModeRefresh: true);
+        await RefreshHybridGpuProtectionAsync(refreshConfiguration: false);
         LogStage("hybrid GPU protection initialization");
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _powerModeSubscribed = true;
@@ -1142,6 +1148,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
     public void AttachWindow(ToolkitMainWindow window, bool startToTrayRequested)
     {
         _window = window;
+        window.Activated += OnWindowActivated;
         InitializeTray();
     }
 
@@ -1402,12 +1409,21 @@ internal sealed class ToolkitRuntimeService : IDisposable
         _fanWatchdog.TryDisarm(out _);
     }
 
-    public async Task<PowerSettingsState> ReadPowerSettingsAsync()
+    private PowerReadContext PowerContext() => new(Snapshot.PerformanceMode, _itsModeReadGeneration,
+        _cachedBattery?.IsAcConnected, BetaCpuPowerKind, NvApiGpuPowerEnabled,
+        GpuTelemetryControl.SamplingState.Generation, _powerLockRevision);
+
+    // Only call under _powerSettingsGate. Writes and their confirmation reads
+    // never use a pre-write sample.
+    private Task<PowerSettingsState> ReadPowerSampleAsync(bool fresh = false) =>
+        _powerReadback.ReadAsync(PowerContext(), ReadPowerSettingsCore, fresh);
+
+    public async Task<PowerSettingsState> ReadPowerSettingsAsync(bool fresh = true)
     {
         await _powerSettingsGate.WaitAsync();
         try
         {
-            return await Task.Run(ReadPowerSettingsCore);
+            return await ReadPowerSampleAsync(fresh);
         }
         finally
         {
@@ -1427,7 +1443,11 @@ internal sealed class ToolkitRuntimeService : IDisposable
             var confirmed = await Task.Run(() =>
                 ApplyPowerSettingsCore(state));
             if (revision == _powerLockRevision && ReferenceEquals(profile, CurrentPowerModeLock(create: false)))
+            {
+                _cachedPowerSettings = confirmed;
+                Snapshot = Snapshot with { PowerSettings = confirmed };
                 UpdatePowerLockTargetAfterApply(confirmed, state);
+            }
             return confirmed;
         }
         finally
@@ -1490,6 +1510,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
                     NvPcfPowerController.ReadAfterReset());
             });
             _cachedPowerSettings = confirmed;
+            Snapshot = Snapshot with { PowerSettings = confirmed };
             UpdatePowerLockTargetAfterApply(confirmed);
             return confirmed;
         }
@@ -1621,6 +1642,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
                 ResetAcceptedPowerLimits();
             CurveProfileStore.SaveSettings(Settings);
             _cachedPowerSettings = null;
+            _powerReadback.Invalidate();
             OverviewLayoutChanged?.Invoke(this, EventArgs.Empty);
             return null;
         }
@@ -2128,6 +2150,9 @@ internal sealed class ToolkitRuntimeService : IDisposable
                 return L("Windows 需要重启系统才能完成显卡重启。", "Restart Windows to complete the GPU restart.");
             }
             _cachedPowerSettings = null;
+            _powerReadback.Invalidate();
+            GraphicsDeviceNodes.Invalidate();
+            _firmwareChecks.RequireCheck();
             NvPcfPowerController.Shutdown();
             GpuTelemetryControl.RestartWorkers();
             _nextGpuOverclockRetry = DateTimeOffset.MinValue;
@@ -2597,15 +2622,35 @@ internal sealed class ToolkitRuntimeService : IDisposable
 
     public async Task RefreshAsync(bool force = false)
     {
-        if (_polling || _disposed || _gpuRestartBusy)
+        if (_disposed || _gpuRestartBusy) return;
+        if (_polling)
+        {
+            _forceRefreshPending |= force;
             return;
+        }
+        _polling = true;
+        try
+        {
+            do
+            {
+                _forceRefreshPending = false;
+                await RefreshCoreAsync(force);
+                force = _forceRefreshPending;
+            }
+            while (force && !_disposed && !_gpuRestartBusy);
+        }
+        finally { _polling = false; }
+    }
+
+    private async Task RefreshCoreAsync(bool force)
+    {
         ItsMode? modeToLink = null;
         int? modeToLinkGeneration = null;
-        _polling = true;
         var itsReadGeneration = Volatile.Read(ref _itsModeReadGeneration);
         try
         {
-            await RefreshHybridGpuProtectionAsync(forceGpuModeRefresh: force);
+            var refreshConfiguration = await _firmwareChecks.TakeAsync(_gameProcessDetector.AreGamesRunning);
+            await RefreshHybridGpuProtectionAsync(refreshConfiguration);
 
             if (_fanRuntime is not null && force)
                 await _fanRuntime.RuntimeRefreshAsync();
@@ -2620,7 +2665,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
             var quiet = Snapshot.QuietPerformance;
             if (!_switchingPerformanceMode && Report?.IsAvailable(FeatureIds.PerformanceMode) == true)
             {
-                quiet = await Task.Run(() => ReadQuietStatus(new ItsModeDetector().GetControlPath(), force));
+                quiet = await Task.Run(() => ReadQuietStatus(new ItsModeDetector().GetControlPath(), refreshConfiguration));
                 if (_switchingPerformanceMode || itsReadGeneration != Volatile.Read(ref _itsModeReadGeneration))
                     quiet = Snapshot.QuietPerformance;
             }
@@ -2671,8 +2716,9 @@ internal sealed class ToolkitRuntimeService : IDisposable
                 {
                     try
                     {
-                        _cachedPowerSettings = await Task.Run(
-                            ReadPowerSettingsCore);
+                        var context = PowerContext();
+                        var measured = await ReadPowerSampleAsync();
+                        if (context == PowerContext()) _cachedPowerSettings = measured;
                     }
                     catch (Exception ex)
                     {
@@ -2764,10 +2810,6 @@ internal sealed class ToolkitRuntimeService : IDisposable
             };
             SnapshotChanged?.Invoke(this, EventArgs.Empty);
             SetStatus(L("状态刷新失败：", "Refresh failed: ") + ex.Message);
-        }
-        finally
-        {
-            _polling = false;
         }
         if (modeToLink.HasValue && modeToLinkGeneration.HasValue)
         {
@@ -3132,6 +3174,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
             _lastConfirmedItsMode = mode;
             Interlocked.Increment(ref _itsModeReadGeneration);
             var switchState = compositeConfirmed ? Snapshot.QuietPerformance : await Task.Run(() => ReadQuietStatus(controlPath, force: true));
+            _powerReadback.Invalidate();
             Snapshot = Snapshot with { ItsMode = mode, QuietPerformance = switchState };
             SnapshotChanged?.Invoke(this, EventArgs.Empty);
             _confirmedPerformanceModeDuringRefresh = mode;
@@ -3182,6 +3225,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
         await _powerSettingsGate.WaitAsync();
         try
         {
+            _powerReadback.Invalidate();
             var confirmed = await Task.Run(() =>
             {
                 NvPcfPowerController.ResetToDefaults();
@@ -3440,6 +3484,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
 
     public async Task<string?> SetGpuModeAsync(GpuWorkingMode target)
     {
+        await _gpuModeGate.WaitAsync();
         try
         {
             var hasCurrentBootTarget =
@@ -3456,13 +3501,12 @@ internal sealed class ToolkitRuntimeService : IDisposable
             if (hasCurrentBootTarget && target == pendingTarget)
             {
                 PublishGpuTransitionState();
-                await RefreshAsync(force: true);
                 return null;
             }
 
             var state = hasCurrentBootTransition
                 ? null
-                : await Task.Run(GpuModeController.ReadState);
+                : await Task.Run(GpuModeController.ReadFreshState);
             var source = hasCurrentBootTransition
                 ? transition.Source
                 : _legacyGpuModeOverride ?? state!.CurrentMode;
@@ -3505,19 +3549,23 @@ internal sealed class ToolkitRuntimeService : IDisposable
                 else
                 {
                     ClearLegacyLiveGpuModeOverride();
-                    _cachedGpuMode = null;
-                    _lastGpuRefresh = DateTimeOffset.MinValue;
                 }
             }
             CurveProfileStore.SaveSettings(Settings);
             PublishGpuTransitionState();
-            await RefreshAsync(force: true);
             return null;
         }
         catch (Exception ex)
         {
             ToolkitLog.Error("GPU working-mode switch failed.", ex);
             return ex.Message;
+        }
+        finally
+        {
+            _lastGpuRefresh = DateTimeOffset.MinValue;
+            _powerReadback.Invalidate();
+            _gpuModeGate.Release();
+            await RefreshAsync(force: true);
         }
     }
 
@@ -4277,8 +4325,10 @@ internal sealed class ToolkitRuntimeService : IDisposable
                     ? new TemperatureReader()
                     : null;
             }
+            _firmwareChecks.RequireCheck();
+            GraphicsDeviceNodes.Invalidate();
+            _powerReadback.Invalidate();
             _cachedBattery = null;
-            _cachedGpuMode = null;
             _cachedPowerSettings = null;
             _lastBatteryRefresh = DateTimeOffset.MinValue;
             _lastGpuRefresh = DateTimeOffset.MinValue;
@@ -4634,7 +4684,9 @@ internal sealed class ToolkitRuntimeService : IDisposable
         {
             try
             {
-                var state = await Task.Run(GpuModeController.ReadState);
+                var state = await Task.Run(GpuModeController.ReadFreshState);
+                _cachedGpuMode = state;
+                _lastGpuRefresh = DateTimeOffset.UtcNow;
                 if (state.CurrentMode == pending)
                 {
                     GpuModeRestartState.Clear(Settings);
@@ -4656,6 +4708,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
                 }
 
                 Settings.PendingGpuModePostBootAttempts++;
+                _lastGpuRefresh = DateTimeOffset.MinValue;
                 var result = await Task.Run(() =>
                     GpuModeController.SetMode(pending));
                 if (result.RequiresRestart)
@@ -4740,7 +4793,12 @@ internal sealed class ToolkitRuntimeService : IDisposable
             }
 
             failureSelection = effectiveSelection with { };
-            var current = await Task.Run(ReadPowerSettingsCore);
+            var readContext = PowerContext();
+            // A shared sample can confirm an unchanged target, but re-read
+            // before a corrective write that also carries companion values.
+            var current = await _powerReadback.ReadAsync(readContext, ReadPowerSettingsCore,
+                canShare: sample => !PowerSettingsController.RequiresLockReapply(sample, target!, effectiveSelection));
+            if (readContext != PowerContext()) return;
             failureCpuKind = current.BetaCpuPowerKind ?? failureCpuKind;
             var active = CurrentPowerModeLock(create: false);
             if (revision != _powerLockRevision || !ReferenceEquals(active, modeLock) || active?.Locks != selection || active?.Target != desiredTarget)
@@ -4748,6 +4806,8 @@ internal sealed class ToolkitRuntimeService : IDisposable
                 return;
             }
 
+            // The overview may have skipped its read while the lock held the gate.
+            _cachedPowerSettings = current;
             var readback = PowerLockAcceptancePolicy.Inspect(current, effectiveSelection);
             var latestReadback = current;
             var issues = readback.Issues.ToList();
@@ -4787,6 +4847,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
                     target!,
                     effectiveSelection);
                 Exception? wmiLockError = null;
+                _powerReadback.Invalidate();
                 failureStage = PowerLockStage.Write;
                 failureSelection = effectiveSelection with { };
                 await Task.Run(() =>
@@ -4875,9 +4936,10 @@ internal sealed class ToolkitRuntimeService : IDisposable
                 // Do not report the requested state as hardware confirmation.
                 // A backend can accept a write yet clamp it to a different value.
                 failureStage = PowerLockStage.Readback;
-                restored = await Task.Run(ReadPowerSettingsCore);
+                restored = await ReadPowerSampleAsync(fresh: true);
                 latestReadback = restored;
-                if (revision != _powerLockRevision || !ReferenceEquals(modeLock, CurrentPowerModeLock(create: false)) ||
+                if (readContext != PowerContext() || revision != _powerLockRevision ||
+                    !ReferenceEquals(modeLock, CurrentPowerModeLock(create: false)) ||
                     modeLock!.Locks != selection || modeLock.Target != desiredTarget) return;
                 var after = PowerLockAcceptancePolicy.Inspect(restored, effectiveSelection);
                 issues.AddRange(after.Issues);
@@ -4932,6 +4994,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
 
     private void ResetAcceptedPowerLimits()
     {
+        _powerReadback.Invalidate();
         _powerLockRevision++;
         _powerLockFeedback.Reset();
         PowerLockAcceptancePolicy.Clear(Settings);
@@ -5034,40 +5097,44 @@ internal sealed class ToolkitRuntimeService : IDisposable
         _systemThemeSubscribed = shouldSubscribe;
     }
 
-    private async Task RefreshHybridGpuProtectionAsync(
-        bool forceGpuModeRefresh)
+    private void OnWindowActivated(object? sender, EventArgs args) => RequestFirmwareReview();
+
+    internal void RequestFirmwareReview() => _firmwareChecks.OnForeground();
+
+    private async Task RefreshHybridGpuProtectionAsync(bool refreshConfiguration)
     {
-        GpuWorkingMode? mode =
-            _legacyGpuModeOverride ?? _cachedGpuMode?.CurrentMode ?? _fanRuntime?.RuntimeSnapshot().GpuMode;
-        var now = DateTimeOffset.UtcNow;
-        if (Report?.IsAvailable(FeatureIds.GpuMode) == true &&
-            !_legacyGpuModeOverride.HasValue &&
-            (forceGpuModeRefresh ||
-             _cachedGpuMode is null ||
-             now - _lastGpuRefresh >= TimeSpan.FromSeconds(5)))
+        await _gpuModeGate.WaitAsync();
+        try
         {
-            try
+            GpuWorkingMode? mode =
+                _legacyGpuModeOverride ?? _cachedGpuMode?.CurrentMode ?? _fanRuntime?.RuntimeSnapshot().GpuMode;
+            var now = DateTimeOffset.UtcNow;
+            if (Report?.IsAvailable(FeatureIds.GpuMode) == true &&
+                !_legacyGpuModeOverride.HasValue &&
+                (refreshConfiguration || now - _lastGpuRefresh >= TimeSpan.FromSeconds(5)))
             {
-                _cachedGpuMode = await Task.Run(GpuModeController.ReadState);
                 _lastGpuRefresh = now;
-                mode = _cachedGpuMode.CurrentMode;
+                try
+                {
+                    _cachedGpuMode = await Task.Run(() => refreshConfiguration
+                        ? GpuModeController.ReadFreshState()
+                        : GpuModeController.ReadState());
+                    mode = _cachedGpuMode.CurrentMode;
+                }
+                catch (Exception ex)
+                {
+                    ToolkitLog.Warning("GPU working mode could not be refreshed for hybrid GPU protection: " +
+                        ex.Message);
+                }
             }
-            catch (Exception ex)
-            {
-                ToolkitLog.Warning(
-                    "GPU working mode could not be refreshed for hybrid GPU protection: " +
-                    ex.Message);
-            }
-        }
 
-        var isAcConnected = _cachedBattery?.IsAcConnected ?? true;
-        if (BatteryInformationReader.TryGetAcConnectionState(
-                out var currentAcState))
-        {
-            isAcConnected = currentAcState;
-        }
+            var isAcConnected = _cachedBattery?.IsAcConnected ?? true;
+            if (BatteryInformationReader.TryGetAcConnectionState(out var currentAcState))
+                isAcConnected = currentAcState;
 
-        await _hybridAutoGpu.UpdateAsync(mode, isAcConnected);
+            await _hybridAutoGpu.UpdateAsync(mode, isAcConnected);
+        }
+        finally { _gpuModeGate.Release(); }
     }
 
     private void OnPowerModeChanged(
@@ -5112,8 +5179,12 @@ internal sealed class ToolkitRuntimeService : IDisposable
         var ticket = resumed ? _resumeMode.Take() : null;
         try
         {
-            await RefreshHybridGpuProtectionAsync(
-                forceGpuModeRefresh: true);
+            _powerReadback.Invalidate();
+            if (resumed)
+            {
+                GraphicsDeviceNodes.Invalidate();
+                _firmwareChecks.RequireCheck();
+            }
             await RefreshAsync(force: true);
         }
         catch (Exception ex)
@@ -5203,6 +5274,8 @@ internal sealed class ToolkitRuntimeService : IDisposable
             DispatcherPriority.Normal,
             new Action(() =>
             {
+                _firmwareChecks.OnTopologyChanged();
+                _powerReadback.Invalidate();
                 if (!connected &&
                     _legacyGpuModeOverride ==
                     GpuWorkingMode.IntegratedOnly)
@@ -5516,6 +5589,8 @@ internal sealed class ToolkitRuntimeService : IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        if (_window is not null) _window.Activated -= OnWindowActivated;
+        _deviceNotifications?.Dispose();
         AutomationExecution.Dispose();
         if (_automationSessionSubscribed) SystemEvents.SessionSwitch -= OnAutomationSessionSwitch;
         _resumeMode.Cancel();

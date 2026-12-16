@@ -1812,6 +1812,8 @@ internal sealed class ToolkitPerformancePage : ToolkitPageBase,
     {
         if (_coolingOnly)
             ReloadFanDrafts();
+        else
+            Runtime.RequestFirmwareReview();
         SyncRuntimeControls();
         if (!_coolingOnly &&
             Runtime.CanReadPowerSettings)
@@ -2259,13 +2261,8 @@ internal sealed class ToolkitPerformancePage : ToolkitPageBase,
             _powerStatus.Text = L("正在读取当前功耗设置……", "Reading current power settings…");
         try
         {
-            var current = await Runtime.ReadPowerSettingsAsync();
-            _confirmedPower = current;
-            UpdatePowerReadouts(current);
-            if (_powerEditorExpanded && !_powerDirty)
-                ApplyPowerState(current);
-            else if (!_powerDirty)
-                UpdatePowerStatus();
+            var current = await Runtime.ReadPowerSettingsAsync(fresh: false);
+            if (!_disposed) ShowPowerReadback(current);
         }
         catch (Exception ex)
         {
@@ -2275,6 +2272,18 @@ internal sealed class ToolkitPerformancePage : ToolkitPageBase,
         {
             _powerRefreshInProgress = false;
             SyncPowerLockControls();
+        }
+    }
+
+    private void ShowPowerReadback(PowerSettingsState current)
+    {
+        _confirmedPower = current;
+        if (_powerEditorExpanded && !_powerDirty)
+            ApplyPowerState(current);
+        else
+        {
+            UpdatePowerReadouts(current);
+            if (!_powerDirty) UpdatePowerStatus();
         }
     }
 
@@ -2741,8 +2750,13 @@ internal sealed class ToolkitPerformancePage : ToolkitPageBase,
         if (DataContext is PerformanceViewModel viewModel)
             viewModel.Update(Runtime.Snapshot);
         SyncRuntimeControls();
-        if (!_coolingOnly && IsLoaded && IsVisible)
-            _ = RefreshPowerReadoutsAsync();
+        if (!_coolingOnly && IsLoaded && IsVisible && !_powerRefreshInProgress &&
+            Runtime.CanReadPowerSettings && Runtime.Snapshot.PowerSettings is { } current &&
+            !ReferenceEquals(_confirmedPower, current))
+        {
+            ShowPowerReadback(current);
+            SyncPowerLockControls();
+        }
     }
 
     public System.Threading.Tasks.Task RefreshControlStateAsync()

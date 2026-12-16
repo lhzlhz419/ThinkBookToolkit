@@ -731,6 +731,7 @@ internal sealed class DiscreteGpuPresenceDetector
     private readonly Func<DiscreteGpuHardwareIdentity?> _identityProvider;
     private bool _lastReadEjectDiagnostics;
     private DateTimeOffset _lastCapture;
+    private long _revision = -1;
     private DiscreteGpuPresenceSnapshot _cached = new(false, false, []);
 
     public DiscreteGpuPresenceDetector(
@@ -741,17 +742,22 @@ internal sealed class DiscreteGpuPresenceDetector
 
     public DiscreteGpuPresenceSnapshot Capture(bool force = false, bool readEjectDiagnostics = false)
     {
-        if (!force && readEjectDiagnostics == _lastReadEjectDiagnostics &&
+        var revision = GraphicsDeviceNodes.Revision;
+        if (!force && revision == _revision && readEjectDiagnostics == _lastReadEjectDiagnostics &&
             DateTimeOffset.UtcNow - _lastCapture < TimeSpan.FromMilliseconds(500))
         {
             return _cached;
         }
 
+        _revision = revision;
         _lastCapture = DateTimeOffset.UtcNow;
         _lastReadEjectDiagnostics = readEjectDiagnostics;
         try
         {
-            _cached = EnumeratePresentDisplayDevices(_identityProvider(), readEjectDiagnostics);
+            var adapters = GpuDevicePresenceDetector.Capture(force || readEjectDiagnostics);
+            if (!adapters.Reliable)
+                return _cached = new(false, _cached.IsPresent, _cached.MatchingDeviceIds);
+            _cached = MatchAdapters(adapters, _identityProvider(), readEjectDiagnostics);
         }
         catch (Exception ex)
         {
@@ -791,87 +797,29 @@ internal sealed class DiscreteGpuPresenceDetector
         finally { Native.SetupDiDestroyDeviceInfoList(set); }
     }
 
-    private static DiscreteGpuPresenceSnapshot EnumeratePresentDisplayDevices(DiscreteGpuHardwareIdentity? identity, bool readEjectDiagnostics)
+    internal static DiscreteGpuPresenceSnapshot MatchAdapters(GpuDevicePresenceSnapshot adapters,
+        DiscreteGpuHardwareIdentity? identity, bool readEjectDiagnostics)
     {
-        var classGuid = DisplayClassGuid;
-        var handle = Native.SetupDiGetClassDevs(
-            ref classGuid,
-            null,
-            IntPtr.Zero,
-            Native.DigcfPresent);
-        if (handle == Native.InvalidHandleValue)
+        var matches = new List<string>();
+        var siblings = new List<string>();
+        var related = new List<string>();
+        var power = DevicePowerState.Unknown;
+        foreach (var id in adapters.ActiveInstanceIds)
         {
-            throw new Win32Exception(
-                Marshal.GetLastWin32Error(),
-                "SetupDiGetClassDevs failed for display adapters.");
+            var match = identity is { IsEmpty: false } expected ? expected.Matches(id) :
+                id.Contains("VEN_10DE", StringComparison.OrdinalIgnoreCase);
+            if (!match) continue;
+            matches.Add(id);
+            if (!readEjectDiagnostics) continue;
+
+            // Never retain a devnode or its D-state across ejection attempts.
+            if (!GraphicsDeviceNodes.TryLocate(id, out var node, out var problem) || problem != 0)
+                return new(false, true, matches);
+            if (matches.Count == 1) power = ReadDevicePower(node);
+            CollectSiblings(node, siblings, related);
         }
-
-        try
-        {
-            var result = new List<string>();
-            var power = DevicePowerState.Unknown;
-            var siblings = new List<string>();
-            var related = new List<string>();
-            for (uint index = 0; ; index++)
-            {
-                var data = new Native.SpDevInfoData
-                {
-                    Size = Marshal.SizeOf<Native.SpDevInfoData>()
-                };
-                if (!Native.SetupDiEnumDeviceInfo(handle, index, ref data))
-                {
-                    var error = Marshal.GetLastWin32Error();
-                    if (error == Native.ErrorNoMoreItems)
-                        break;
-                    throw new Win32Exception(
-                        error,
-                        "SetupDiEnumDeviceInfo failed for display adapters.");
-                }
-
-                if (Native.CMGetDevNodeStatus(
-                        out var status,
-                        out _,
-                        data.DeviceInstance,
-                        0) != 0 ||
-                    (status & Native.DnHasProblem) != 0)
-                {
-                    continue;
-                }
-
-                _ = Native.SetupDiGetDeviceInstanceId(
-                    handle,
-                    ref data,
-                    null,
-                    0,
-                    out var required);
-                if (required <= 1)
-                    continue;
-                var instanceId = new StringBuilder(required);
-                if (!Native.SetupDiGetDeviceInstanceId(
-                        handle,
-                        ref data,
-                        instanceId,
-                        instanceId.Capacity,
-                        out _))
-                {
-                    continue;
-                }
-                var id = instanceId.ToString();
-                var matches = identity is { IsEmpty: false } expected ? expected.Matches(id) :
-                    id.Contains("VEN_10DE", StringComparison.OrdinalIgnoreCase);
-                if (!matches) continue;
-                result.Add(id);
-                // An individual adapter's D-state cannot describe multiple GPUs.
-                power = readEjectDiagnostics && result.Count == 1 ? ReadDevicePower(handle, ref data) : DevicePowerState.Unknown;
-                if (readEjectDiagnostics) CollectSiblings(data.DeviceInstance, siblings, related);
-            }
-
-            return new(true, result.Count != 0, result, power) { ActiveSiblings = siblings, RelatedInstanceIds = related };
-        }
-        finally
-        {
-            Native.SetupDiDestroyDeviceInfoList(handle);
-        }
+        return new(adapters.Reliable, matches.Count != 0, matches, matches.Count == 1 ? power : DevicePowerState.Unknown)
+            { ActiveSiblings = siblings, RelatedInstanceIds = related };
     }
 
     private static void CollectSiblings(uint gpu, List<string> active, List<string> related)
@@ -894,7 +842,7 @@ internal sealed class DiscreteGpuPresenceDetector
             var buf = new byte[56];
             uint len = (uint)buf.Length;
             // CM_DRP_DEVICE_POWER_DATA is one greater than SPDRP_DEVICE_POWER_DATA.
-            if (Native.CM_Get_DevNode_Registry_PropertyW(device, 0x1f, out var type, buf, ref len, 0) != 0 ||
+            if (GraphicsDeviceNodes.CM_Get_DevNode_Registry_PropertyW(device, 0x1f, out var type, buf, ref len, 0) != 0 ||
                 type != 3 || len < 8 || BitConverter.ToInt32(buf, 4) != 1) return;
             buf = new byte[1024];
             len = (uint)buf.Length;
@@ -902,7 +850,7 @@ internal sealed class DiscreteGpuPresenceDetector
             foreach (uint property in new uint[] { 13, 1 })
             {
                 len = (uint)buf.Length;
-                if (Native.CM_Get_DevNode_Registry_PropertyW(device, property, out type, buf, ref len, 0) == 0 && type == 1 && len > 2)
+                if (GraphicsDeviceNodes.CM_Get_DevNode_Registry_PropertyW(device, property, out type, buf, ref len, 0) == 0 && type == 1 && len > 2)
                 {
                     active.Add(Encoding.Unicode.GetString(buf, 0, (int)len).TrimEnd('\0'));
                     return;
@@ -912,12 +860,13 @@ internal sealed class DiscreteGpuPresenceDetector
         }
     }
 
-    private static DevicePowerState ReadDevicePower(IntPtr set, ref Native.SpDevInfoData device)
+    private static DevicePowerState ReadDevicePower(uint node)
     {
-        const uint spdrpDevicePowerData = 0x1E;
+        const uint cmDrpPowerData = 0x1F;
         var buffer = new byte[56]; // CM_POWER_DATA, including PD_MostRecentPowerState after PD_Size.
-        if (!Native.SetupDiGetDeviceRegistryPropertyW(set, ref device, spdrpDevicePowerData, out var type,
-                buffer, (uint)buffer.Length, out var size) || type != 3 || size < 8 || size > buffer.Length ||
+        uint size = (uint)buffer.Length;
+        if (GraphicsDeviceNodes.CM_Get_DevNode_Registry_PropertyW(node, cmDrpPowerData, out var type,
+                buffer, ref size, 0) != 0 || type != 3 || size < 8 || size > buffer.Length ||
             BitConverter.ToUInt32(buffer, 0) < 8) return DevicePowerState.Unknown;
         var value = BitConverter.ToInt32(buffer, 4);
         return value is >= 1 and <= 4 ? (DevicePowerState)value : DevicePowerState.Unknown;
@@ -927,12 +876,7 @@ internal sealed class DiscreteGpuPresenceDetector
     {
         public static readonly IntPtr InvalidHandleValue = new(-1);
         public const uint DigcfPresent = 0x00000002;
-        public const int ErrorNoMoreItems = 259;
         public const uint DnHasProblem = 0x00000400;
-
-        [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
-        public static extern bool SetupDiGetDeviceRegistryPropertyW(IntPtr set, ref SpDevInfoData device,
-            uint property, out uint type, [Out] byte[] buffer, uint size, out uint required);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct PropertyChange { public uint HeaderSize, Function, StateChange, Scope, HardwareProfile; }
@@ -978,25 +922,6 @@ internal sealed class DiscreteGpuPresenceDetector
 
         [DllImport("setupapi.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool SetupDiEnumDeviceInfo(
-            IntPtr deviceInfoSet,
-            uint memberIndex,
-            ref SpDevInfoData deviceInfoData);
-
-        [DllImport(
-            "setupapi.dll",
-            CharSet = CharSet.Unicode,
-            SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool SetupDiGetDeviceInstanceId(
-            IntPtr deviceInfoSet,
-            ref SpDevInfoData deviceInfoData,
-            StringBuilder? deviceInstanceId,
-            int deviceInstanceIdSize,
-            out int requiredSize);
-
-        [DllImport("setupapi.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SetupDiDestroyDeviceInfoList(
             IntPtr deviceInfoSet);
 
@@ -1005,8 +930,6 @@ internal sealed class DiscreteGpuPresenceDetector
         [DllImport("cfgmgr32.dll")] public static extern uint CM_Get_Sibling(out uint sibling, uint device, uint flags);
         [DllImport("cfgmgr32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
         public static extern uint CM_Get_Device_IDW(uint device, StringBuilder id, int capacity, uint flags);
-        [DllImport("cfgmgr32.dll", ExactSpelling = true)]
-        public static extern uint CM_Get_DevNode_Registry_PropertyW(uint device, uint property, out uint type, [Out] byte[] buffer, ref uint length, uint flags);
 
         [DllImport("cfgmgr32.dll", EntryPoint = "CM_Get_DevNode_Status")]
         public static extern uint CMGetDevNodeStatus(

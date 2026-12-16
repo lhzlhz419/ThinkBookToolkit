@@ -40,37 +40,71 @@ internal sealed class QuietPerformanceController
 {
     private readonly object _sync = new();
     private QuietPerformanceStatus _last = QuietPerformanceStatus.Unsupported;
-    private long _lastProbe;
+    private readonly Func<int?> _readBits;
+    private readonly Func<bool> _serviceRunning;
+    private readonly Func<IEnumerable<string>> _readBios;
+    private readonly TimeProvider _clock;
+    private long? _lastProbe;
+    private bool _serviceReady;
+    private bool _retryVerification;
     private const string ServiceName = "LenovoProcessManagement";
 
-    // Called off the UI thread. The Dispatcher capability bit avoids repeatedly
-    // enumerating BIOS settings on machines that do not expose these controls.
+    internal QuietPerformanceController() : this(ReadDispatcherBits, IsServiceRunning, ReadBiosSettings, TimeProvider.System) { }
+
+    internal QuietPerformanceController(Func<int?> readBits, Func<bool> serviceRunning,
+        Func<IEnumerable<string>> readBios, TimeProvider clock)
+    {
+        _readBits = readBits;
+        _serviceRunning = serviceRunning;
+        _readBios = readBios;
+        _clock = clock;
+    }
+
+    private static int? ReadDispatcherBits()
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(ItsModeDetector.ModernPath, writable: false);
+        return key?.GetValue("PE_SpecialPowerMode") as int?;
+    }
+
+    private static bool IsServiceRunning()
+    {
+        using var service = new ServiceController(ServiceName);
+        return service.Status == ServiceControllerStatus.Running;
+    }
+
     internal QuietPerformanceStatus Read(bool force = false)
     {
         lock (_sync)
         {
-            if (!force && _lastProbe != 0 && Stopwatch.GetElapsedTime(_lastProbe) <
+            if (!force && _lastProbe is long last && _clock.GetElapsedTime(last) <
                 TimeSpan.FromSeconds(_last.State == QuietSwitch.Unsupported ? 30 : 5)) return _last;
             int? bits = null;
+            var changed = force || !_serviceReady;
             QuietPerformanceStatus next;
             try
             {
-                using var key = Registry.LocalMachine.OpenSubKey(ItsModeDetector.ModernPath, writable: false);
-                bits = key?.GetValue("PE_SpecialPowerMode") as int?;
-                if ((bits.GetValueOrDefault() & 1) == 0) next = QuietPerformanceStatus.Unsupported;
+                bits = _readBits();
+                var ready = (bits.GetValueOrDefault() & 1) != 0 && _serviceRunning();
+                // The registry is a change hint. A switch still requires a
+                // real BIOS readback, even if the Dispatcher has not caught up.
+                changed |= (bits & 3) != (_last.DispatcherBits & 3);
+                _serviceReady = ready;
+                if ((bits.GetValueOrDefault() & 1) == 0)
+                    next = QuietPerformanceStatus.Unsupported;
+                else if (!ready)
+                    next = new(QuietSwitch.Unknown, bits, "LenovoProcessManagement is not running.");
                 else
-                {
-                    using var service = new ServiceController(ServiceName);
-                    next = service.Status == ServiceControllerStatus.Running
-                        ? Parse(ReadBiosSettings(), bits!.Value)
-                        : new(QuietSwitch.Unknown, bits, "LenovoProcessManagement is not running.");
-                }
+                    next = changed || _retryVerification ? Parse(_readBios(), bits!.Value) : _last;
             }
             catch (Exception ex) { next = new(QuietSwitch.Unknown, bits, ex.GetBaseException().Message); }
+            // Allow one delayed read if firmware lagged behind the Dispatcher.
+            // A permanently missing or inconsistent setting must not turn the
+            // sensor loop into a BIOS enumeration loop.
+            _retryVerification = changed && _serviceReady && !next.ConfirmsSwitch((bits.GetValueOrDefault() & 2) != 0);
             if (next != _last && next.State == QuietSwitch.Unknown)
                 ToolkitLog.Warning("Quiet performance state unavailable: " + next.Detail);
             _last = next;
-            _lastProbe = Stopwatch.GetTimestamp();
+            _lastProbe = _clock.GetTimestamp();
             return next;
         }
     }

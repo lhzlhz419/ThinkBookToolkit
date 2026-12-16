@@ -104,19 +104,7 @@ internal static class PowerSettingsController
         .ToArray();
 
     private static readonly Lazy<PowerDeviceProfile> DetectedProfile = new(() =>
-    {
-        IReadOnlyList<string> gpus = [];
-        try
-        {
-            gpus = DeviceInformationService.ReadAll().Gpus
-                .Select(gpu => gpu.Name)
-                .ToArray();
-        }
-        catch
-        {
-        }
-        return ResolveProfile(DeviceModelDetector.CurrentIdentity.Model, gpus);
-    });
+        ResolveProfile(DeviceModelDetector.CurrentIdentity.Model, GpuDevicePresenceDetector.Capture().PresentNames));
 
     public static IReadOnlyList<int> TurboTimeLimits { get; } =
         [20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160];

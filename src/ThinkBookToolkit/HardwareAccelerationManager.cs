@@ -2,7 +2,6 @@ using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Management;
 using System.Windows.Interop;
 using System.Windows.Media;
 
@@ -86,33 +85,8 @@ internal static class HardwareAccelerationManager
         _ => null
     };
 
-    public static HardwareAccelerationAvailability DetectAvailability()
-    {
-        var names = new List<string>();
-        try
-        {
-            using var searcher = new ManagementObjectSearcher(
-                "SELECT Name, ConfigManagerErrorCode FROM Win32_VideoController");
-            foreach (ManagementObject item in searcher.Get())
-            {
-                using (item)
-                {
-                    var errorCode = Convert.ToUInt32(
-                        item["ConfigManagerErrorCode"] ?? 0u);
-                    var name = Convert.ToString(item["Name"]);
-                    if (errorCode == 0 && !string.IsNullOrWhiteSpace(name))
-                        names.Add(name.Trim());
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            ToolkitLog.Warning(
-                "Display adapters could not be detected for hardware acceleration settings: " +
-                ex.Message);
-        }
-        return Classify(names);
-    }
+    public static HardwareAccelerationAvailability DetectAvailability() =>
+        Classify(GpuDevicePresenceDetector.Capture().ActiveNames);
 
     internal static HardwareAccelerationAvailability Classify(
         IEnumerable<string> adapterNames)

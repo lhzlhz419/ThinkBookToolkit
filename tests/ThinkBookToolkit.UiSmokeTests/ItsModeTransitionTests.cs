@@ -11,6 +11,7 @@ internal static class ItsModeTransitionTests
     internal static void Run()
     {
         VerifyQuietPerformance();
+        System.Threading.Tasks.Task.Run(RefreshPerformanceTests.RunAsync).GetAwaiter().GetResult();
         var legacy = ItsModeDetector.ResolveControlPath(8191, true);
         var modernReads = 0;
         foreach (var target in new[] { ItsMode.PowerSaving, ItsMode.Performance, ItsMode.Geek })

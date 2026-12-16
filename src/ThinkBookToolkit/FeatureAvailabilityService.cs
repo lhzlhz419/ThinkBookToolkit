@@ -728,32 +728,8 @@ internal static class FeatureAvailabilityService
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
-    private static bool HasNvidiaDisplayAdapter()
-    {
-        try
-        {
-            using var searcher = new System.Management.ManagementObjectSearcher(
-                "SELECT Name FROM Win32_PnPEntity " +
-                "WHERE PNPClass = 'Display'");
-            using var items = searcher.Get();
-            foreach (System.Management.ManagementObject item in items)
-            {
-                using (item)
-                {
-                    if (Convert.ToString(item["Name"])?.Contains(
-                            "NVIDIA",
-                            StringComparison.OrdinalIgnoreCase) == true)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        catch
-        {
-        }
-        return false;
-    }
+    private static bool HasNvidiaDisplayAdapter() =>
+        GpuDevicePresenceDetector.Capture().HasNvidiaDevice;
 
     private static void Probe(
         ICollection<FeatureAvailability> result,

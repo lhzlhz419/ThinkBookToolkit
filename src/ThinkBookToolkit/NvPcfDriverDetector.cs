@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Management;
+using System.Diagnostics;
 using Microsoft.Win32;
 
 namespace ThinkBookToolkit;
@@ -10,30 +10,28 @@ internal enum NvPcfDriverStatus { Unknown, Available, Missing, Disabled, Unavail
 
 internal sealed class NvPcfDriverDetector
 {
-    private DateTimeOffset _nextCheck;
+    private long _lastCheck;
+    private long _revision = -1;
     private NvPcfDriverStatus _cached;
 
     internal NvPcfDriverStatus Capture()
     {
-        if (DateTimeOffset.UtcNow < _nextCheck) return _cached;
-        _nextCheck = DateTimeOffset.UtcNow.AddSeconds(5);
+        var revision = GraphicsDeviceNodes.Revision;
+        var fallbackSeconds = GraphicsDeviceNodes.Watching && _cached == NvPcfDriverStatus.Available ? 30 : 5;
+        if (revision == _revision && Stopwatch.GetElapsedTime(_lastCheck) < TimeSpan.FromSeconds(fallbackSeconds))
+            return _cached;
+        _lastCheck = Stopwatch.GetTimestamp();
+        _revision = revision;
         try
         {
             using var service = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\nvpcf");
             if (service is null) return _cached = NvPcfDriverStatus.Missing;
             if (service.GetValue("Start") is int start && start == 4) return _cached = NvPcfDriverStatus.Disabled;
-            using var searcher = new ManagementObjectSearcher(@"root\CIMV2",
-                "SELECT Present, ConfigManagerErrorCode FROM Win32_PnPEntity WHERE Service = 'nvpcf'");
-            searcher.Options.Timeout = TimeSpan.FromSeconds(3);
-            using var results = searcher.Get();
             var devices = new List<(bool Present, uint Error)>();
-            foreach (ManagementObject device in results)
+            foreach (var id in GraphicsDeviceNodes.NvPcfIds())
             {
-                using (device)
-                {
-                    var error = Convert.ToUInt32(device["ConfigManagerErrorCode"] ?? uint.MaxValue);
-                    devices.Add((device["Present"] is not false && error != 45, error));
-                }
+                if (GraphicsDeviceNodes.TryLocate(id, out _, out var error))
+                    devices.Add((error != 45, error));
             }
             return _cached = Evaluate(devices);
         }

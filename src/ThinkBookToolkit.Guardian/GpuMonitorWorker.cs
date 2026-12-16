@@ -58,6 +58,7 @@ internal static class GpuMonitorWorker
     {
         using var log = new GuardianLog(
             ToolkitStoragePaths.Logs, "gpu-worker", CurveProfileStore.SettingsPath);
+        using var deviceNotifications = new GraphicsDeviceNodes();
         Computer? computer = null;
         GuardianNvidiaTelemetryReader? privateTelemetry = null;
         GuardianNvidiaStateReader? stateReader = null;
