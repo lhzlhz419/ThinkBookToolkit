@@ -230,7 +230,7 @@ internal static class Program
         using var runtime = new ToolkitRuntimeService(settings);
         ModernTheme.Apply(Application.Current, runtime.IsDark);
         var window = new ToolkitMainWindow(runtime, enableHardwareDetection: false);
-        Assert(window.Title == "ThinkBook Toolkit v1.1.1",
+        Assert(window.Title == "ThinkBook Toolkit v1.1.2",
             "The native title bar does not show the current application version.");
         var backgroundLayer = typeof(ToolkitMainWindow)
             .GetField(
@@ -345,7 +345,7 @@ internal static class Program
         using (var versionSettingsPage = new ToolkitSettingsPage(runtime))
         {
             Assert(ContainsText(versionSettingsPage, "当前版本") &&
-                   ContainsText(versionSettingsPage, "v1.1.1") &&
+                   ContainsText(versionSettingsPage, "v1.1.2") &&
                    ContainsButtonText(versionSettingsPage, "检查更新") &&
                    ContainsText(versionSettingsPage, "软件更新检查") &&
                    ContainsText(versionSettingsPage, "自定义游戏检测路径"),
@@ -3433,7 +3433,7 @@ internal static class Program
 
     private static void VerifyApplicationUpdateService()
     {
-        Assert(ApplicationUpdateService.CurrentVersionText == "1.1.1",
+        Assert(ApplicationUpdateService.CurrentVersionText == "1.1.2",
             "The application version is not the expected release version.");
         var release = ApplicationUpdateService.ParseReleaseJson(
             "{\"tag_name\":\"v1.2.0\",\"html_url\":" +

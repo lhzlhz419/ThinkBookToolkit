@@ -1,5 +1,5 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "1.1.1"
+  #define AppVersion "1.1.2"
 #endif
 #ifndef AppDisplayVersion
   #define AppDisplayVersion AppVersion
@@ -8,10 +8,10 @@
   #define InstallerBaseName "ThinkBookToolkit-" + AppVersion + "-Setup"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\dist\v1.1.1\ThinkBookToolkit-1.1.1-win-x64-framework-dependent"
+  #define SourceDir "..\dist\v1.1.2\ThinkBookToolkit-1.1.2-win-x64-framework-dependent"
 #endif
 #ifndef OutputDir
-  #define OutputDir "..\dist\v1.1.1"
+  #define OutputDir "..\dist\v1.1.2"
 #endif
 #ifndef ChineseMessagesFile
   #define ChineseMessagesFile "compiler:Languages\ChineseSimplified.isl"

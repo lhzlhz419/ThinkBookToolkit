@@ -7,6 +7,47 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-20
+
+### Added
+
+- Added optional NVIDIA P-State locking in the overclock settings. The selector
+  lists Dynamic and driver-reported levels, including state-only None options.
+- Added pending dGPU ejection status and diagnostics for driver clients, powered
+  PCIe siblings, driver-reported blockers and processes associated with recent
+  wake requests.
+- Added Intelligent Sensing and OLED screen protection on compatible devices.
+  Detection also checks the configured dependency folder for Lenovo components.
+- Added separate LP E-core frequency readings in Overview, OSD and recordings,
+  and support for grouping multiple plugin sensor curves on one chart.
+- Added WMI fan control for QLCN XiaoXin Pro 14 models. Both fans default to a
+  maximum of 6700 RPM and honor individual overrides.
+
+### Changed
+
+- Cache GPU capabilities and firmware routing to keep BIOS enumeration out of
+  regular background polling. Keep live GPU state checks, share adjacent power
+  reads and use device notifications for adapter and NVPCF detection.
+- Restrict drive health, temperature and partition queries to internal drives.
+  Hide unavailable memory temperatures and discrete-only controls on systems
+  without a discrete GPU or GPU mode selection.
+- Show verified driver and BIOS entries with applicability details on request.
+  Windows 10 uses its own catalog first. Windows 11 fallback packages and items
+  with unmet prerequisites require individual confirmation.
+- Build signed test installers on branch pushes. Tagged releases are validated
+  and published through a separate workflow with custom or generated notes.
+
+### Fixed
+
+- Preserved the selected fan strategy during full speed, kept separate Quiet
+  Performance fan links and retained CPU power locks when applying edits.
+- Fixed narrow-window clipping, scaling across monitors and a hang when
+  transparent overlays resized during DPI changes.
+- Improved Windows 10 refresh-rate fallback and verification. Added power checks
+  and the interactive Lenovo wizard for the verified R2CN61WW BIOS package.
+- Corrected LP E-core clock mapping, Blackwell hotspot readings and main
+  warranty dates affected by unrelated long-term service plans.
+
 ## [1.1.1] - 2026-11-12
 
 ### Added
@@ -624,7 +665,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
 - First public release with the replaceable fan-backend contract and the core
   ThinkBook Toolkit device controls.
 
-[Unreleased]: https://github.com/lhzlhz419/ThinkBookToolkit/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/lhzlhz419/ThinkBookToolkit/compare/v1.1.2...HEAD
+[1.1.2]: https://github.com/lhzlhz419/ThinkBookToolkit/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/lhzlhz419/ThinkBookToolkit/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/lhzlhz419/ThinkBookToolkit/compare/v1.0.4...v1.1.0
 [1.0.3]: https://github.com/lhzlhz419/ThinkBookToolkit/compare/v1.0.2...v1.0.3
