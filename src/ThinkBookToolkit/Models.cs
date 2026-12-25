@@ -400,6 +400,9 @@ public sealed class AppSettings
     public GpuOverclockSettings GpuOverclock { get; set; } = new();
     public bool AutoEnableGpuOverclockOnStartup { get; set; }
     public List<AutomationDefinition> Automations { get; set; } = [];
+    public bool ShowPerformanceTrayIcon { get; set; }
+    public ItsMode BatteryTrayDefault { get; set; }
+    public ItsMode PluggedInTrayDefault { get; set; }
     public bool AutomationEnabled { get; set; }
     public List<KeyboardMacroDefinition> Macros { get; set; } = [];
     public bool MacroEnabled { get; set; }
