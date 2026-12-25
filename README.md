@@ -33,6 +33,10 @@ ThinkBook hardware. Its WPF interface keeps routine controls in one window and
 loads device capabilities progressively so the overview becomes usable first.
 It runs independently and does not require ThinkBook Fan Control.
 
+Right-click Toolkit’s tray icon to switch Lenovo performance modes or set
+separate defaults for battery and plugged-in use. Enable **Show mode on tray icon**
+to see the current mode at a glance. The icon and open menu follow Fn+Q changes.
+
 Current feature groups include:
 
 - performance mode, GPU working mode, live temperatures, power readings, and
