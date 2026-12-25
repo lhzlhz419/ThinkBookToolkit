@@ -85,7 +85,7 @@ internal sealed record ToolkitRuntimeSnapshot(
         null);
 }
 
-internal sealed class ToolkitRuntimeService : IDisposable
+internal sealed partial class ToolkitRuntimeService : IDisposable
 {
     internal static TimeSpan BatteryRefreshInterval { get; } =
         TimeSpan.FromSeconds(2);
@@ -2793,6 +2793,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
                 battery?.IsAcConnected,
                 automationGamesRunning);
             UpdateTrayText();
+            RefreshPerformanceTray();
             SyncPowerSettingsLockTimer();
             if (TrackFanPerformanceMode(Snapshot) is { } generation)
             {
@@ -5457,6 +5458,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
         if (_trayMenu is null)
             return;
         _trayMenu.Items.Clear();
+        AddPerformanceTrayItems(_trayMenu);
         var state = Snapshot.FanControlRunning
             ? L("Toolkit 正在控制风扇", "Toolkit controls the fans")
             : L("固件自动控制", "Firmware automatic control");
@@ -5628,6 +5630,7 @@ internal sealed class ToolkitRuntimeService : IDisposable
         {
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
+            _performanceIcon?.Dispose();
         }
         _trayMenu?.Dispose();
         DisplaySettingsController.Shutdown();

@@ -391,6 +391,9 @@ public static class CurveProfileStore
                 loaded.AutoEnableGpuOverclockOnStartup;
             defaults.Automations = AutomationSettingsDefaults.Normalize(
                 loaded.Automations);
+            defaults.ShowPerformanceTrayIcon = loaded.ShowPerformanceTrayIcon;
+            defaults.BatteryTrayDefault = loaded.BatteryTrayDefault;
+            defaults.PluggedInTrayDefault = loaded.PluggedInTrayDefault;
             defaults.AutomationEnabled = loaded.AutomationEnabled;
             defaults.Macros = KeyboardMacroDefaults.Normalize(loaded.Macros);
             defaults.MacroEnabled = loaded.MacroEnabled;
