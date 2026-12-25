@@ -2,6 +2,9 @@ using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
+using System.Threading;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using Forms = System.Windows.Forms;
 
 namespace ThinkBookToolkit;
@@ -14,11 +17,77 @@ internal sealed partial class ToolkitRuntimeService
     private ItsMode? _renderedMode;
     private int _trayRequest;
 
+    private Action<ItsMode>? _updateModeChecks;
+    private ItsModeControlPath _watchPath;
+    private ManualResetEvent? _stopTrayWatch;
+
+    [DllImport("advapi32.dll")]
+    private static extern int RegNotifyChangeKeyValue(SafeRegistryHandle key, bool subtree,
+        uint filter, SafeWaitHandle signal, bool asynchronous);
+
+    private void EnsureTrayWatch(Forms.ContextMenuStrip menu, ItsModeControlPath path)
+    {
+        if (_watchPath == path) return;
+        _stopTrayWatch?.Set();
+        _stopTrayWatch = null;
+        _watchPath = path;
+        if (path == ItsModeControlPath.Unavailable) return;
+
+        var dispatcher = System.Windows.Application.Current.Dispatcher;
+        var stop = _stopTrayWatch = new ManualResetEvent(false);
+        EventHandler closing = (_, _) => stop.Set();
+        menu.Disposed += closing;
+        var name = path == ItsModeControlPath.ModernDispatcher ? ItsModeDetector.ModernPath
+            : @"SYSTEM\CurrentControlSet\Services\LITSSVC\LNBITS\IC\MMC";
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                using var changed = new AutoResetEvent(false);
+                using var key = Registry.LocalMachine.OpenSubKey(name, writable: false);
+                if (key is null) return;
+                WaitHandle[] handles = { stop, changed };
+                bool initial = true;
+                // Re-arm before posting each UI update. REG_NOTIFY_CHANGE_LAST_SET.
+                while (!stop.WaitOne(0) && RegNotifyChangeKeyValue(key.Handle, false, 4,
+                    changed.SafeWaitHandle, true) == 0)
+                {
+                    if (!initial)
+                        dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            if (!_disposed && !menu.IsDisposed && _stopTrayWatch == stop &&
+                                !IsSystemSessionEnding && !ExitRequested)
+                                RenderPerformanceIcon();
+                        }));
+                    initial = false;
+                    if (WaitHandle.WaitAny(handles) != 1) break;
+                }
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.IO.IOException or System.Security.SecurityException)
+            {
+                ToolkitLog.Warning("Tray mode notifications unavailable: " + ex.Message);
+            }
+            finally
+            {
+                dispatcher.BeginInvoke(new Action(() =>
+                {
+                    menu.Disposed -= closing;
+                    if (_stopTrayWatch == stop)
+                    {
+                        _stopTrayWatch = null;
+                        _watchPath = ItsModeControlPath.Unavailable;
+                    }
+                    stop.Dispose();
+                }));
+            }
+        });
+    }
+
     // Lenovo Hotkeys can cycle modes between fan telemetry updates.
     // Keep confirmed in-flight changes authoritative and preserve the quiet overlay.
-    private ItsMode ReadTrayMode()
+    private ItsMode ReadTrayMode(bool live = false)
     {
-        if (!_switchingPerformanceMode && !_disposed && !IsSystemSessionEnding && !ExitRequested)
+        if ((live || !_switchingPerformanceMode) && !_disposed && !IsSystemSessionEnding && !ExitRequested)
         {
             try
             {
@@ -74,6 +143,8 @@ internal sealed partial class ToolkitRuntimeService
     {
         var ac = Snapshot.Battery?.IsAcConnected;
         var path = new ItsModeDetector().GetControlPath();
+        _updateModeChecks = null;
+        EnsureTrayWatch(menu, path);
         if (path == ItsModeControlPath.Unavailable) return;
         var power = ac switch
         {
@@ -85,7 +156,7 @@ internal sealed partial class ToolkitRuntimeService
             ? L("Fn+Q 由 Toolkit 处理", "Toolkit handles Fn+Q")
             : L("Toolkit 未接管 Fn+Q", "Fn+Q left to system");
         menu.Items.Add(new Forms.ToolStripMenuItem(power + " · " + handler) { Enabled = false });
-        AddChoices(L("切换模式", "Switch mode"), null, ReadTrayMode());
+        AddChoices(L("切换模式", "Switch mode"), null, ReadTrayMode(live: true));
         AddChoices(L("电池默认模式", "Battery default"), false, Settings.BatteryTrayDefault);
         AddChoices(L("插电默认模式", "Plugged-in default"), true, Settings.PluggedInTrayDefault);
         var toggle = new Forms.ToolStripMenuItem(L("托盘显示性能模式", "Show mode on tray icon"))
@@ -111,6 +182,7 @@ internal sealed partial class ToolkitRuntimeService
                 if (mode == ItsMode.Unknown ? !source.HasValue : !Snapshot.SupportsSelection(mode, path)) continue;
                 var item = new Forms.ToolStripMenuItem(Name(mode))
                 {
+                    Tag = mode,
                     Checked = mode == selected,
                     Enabled = mode == ItsMode.Unknown || PerformanceModeAvailability.CanSelect(mode, source ?? ac)
                 };
@@ -135,6 +207,18 @@ internal sealed partial class ToolkitRuntimeService
                 };
                 group.DropDownItems.Add(item);
             }
+            if (!source.HasValue)
+            {
+                _updateModeChecks = current =>
+                {
+                    if (group.IsDisposed || selected == current) return;
+                    selected = current;
+                    group.Text = label + " · " + Name(current);
+                    foreach (Forms.ToolStripItem entry in group.DropDownItems)
+                        if (entry is Forms.ToolStripMenuItem choice && choice.Tag is ItsMode value)
+                            choice.Checked = value == current;
+                };
+            }
             menu.Items.Add(group);
         }
     }
@@ -143,7 +227,10 @@ internal sealed partial class ToolkitRuntimeService
     {
         if (_trayIcon is null) return;
         _originalTrayIcon ??= _trayIcon.Icon;
-        ItsMode? mode = Settings.ShowPerformanceTrayIcon ? ReadTrayMode() : null;
+        bool open = _trayMenu?.Visible == true;
+        var current = Settings.ShowPerformanceTrayIcon || open ? ReadTrayMode(live: true) : ItsMode.Unknown;
+        if (open) _updateModeChecks?.Invoke(current);
+        ItsMode? mode = Settings.ShowPerformanceTrayIcon ? current : null;
         if (_renderedMode == mode) return;
         var previous = _performanceIcon;
         _performanceIcon = mode.HasValue ? DrawPerformanceIcon(mode.Value) : null;
