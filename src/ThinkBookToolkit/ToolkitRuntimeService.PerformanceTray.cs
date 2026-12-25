@@ -14,6 +14,26 @@ internal sealed partial class ToolkitRuntimeService
     private ItsMode? _renderedMode;
     private int _trayRequest;
 
+    // Lenovo Hotkeys can cycle modes between fan telemetry updates.
+    // Keep confirmed in-flight changes authoritative and preserve the quiet overlay.
+    private ItsMode ReadTrayMode()
+    {
+        if (!_switchingPerformanceMode && !_disposed && !IsSystemSessionEnding && !ExitRequested)
+        {
+            try
+            {
+                var raw = new ItsModeDetector().ReadMode();
+                if (raw != ItsMode.Unknown)
+                    return Snapshot.QuietPerformance.Selection(raw);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.IO.IOException or System.Security.SecurityException)
+            {
+                // A temporarily inaccessible registry key should not break the tray.
+            }
+        }
+        return Snapshot.PerformanceMode;
+    }
+
     private void RefreshPerformanceTray()
     {
         if (_disposed || _trayIcon is null || IsSystemSessionEnding || ExitRequested) return;
@@ -34,7 +54,7 @@ internal sealed partial class ToolkitRuntimeService
     private async Task ApplyTraySelectionAsync(ItsMode target)
     {
         if (_disposed || IsSystemSessionEnding || ExitRequested ||
-            target == ItsMode.Unknown || !Enum.IsDefined(target) || Snapshot.PerformanceMode == target) return;
+            target == ItsMode.Unknown || !Enum.IsDefined(target) || ReadTrayMode() == target) return;
         try
         {
             if (await SetItsModeAsync(target) is string error)
@@ -61,8 +81,11 @@ internal sealed partial class ToolkitRuntimeService
             false => L("使用电池", "On battery"),
             _ => L("电源未知", "Power source unknown")
         };
-        menu.Items.Add(new Forms.ToolStripMenuItem(power) { Enabled = false });
-        AddChoices(L("切换模式", "Switch mode"), null, Snapshot.PerformanceMode);
+        var handler = _fnKeyManager.IsRunning
+            ? L("Fn+Q 由 Toolkit 处理", "Toolkit handles Fn+Q")
+            : L("Toolkit 未接管 Fn+Q", "Fn+Q left to system");
+        menu.Items.Add(new Forms.ToolStripMenuItem(power + " · " + handler) { Enabled = false });
+        AddChoices(L("切换模式", "Switch mode"), null, ReadTrayMode());
         AddChoices(L("电池默认模式", "Battery default"), false, Settings.BatteryTrayDefault);
         AddChoices(L("插电默认模式", "Plugged-in default"), true, Settings.PluggedInTrayDefault);
         var toggle = new Forms.ToolStripMenuItem(L("托盘显示性能模式", "Show mode on tray icon"))
@@ -120,7 +143,7 @@ internal sealed partial class ToolkitRuntimeService
     {
         if (_trayIcon is null) return;
         _originalTrayIcon ??= _trayIcon.Icon;
-        ItsMode? mode = Settings.ShowPerformanceTrayIcon ? Snapshot.PerformanceMode : null;
+        ItsMode? mode = Settings.ShowPerformanceTrayIcon ? ReadTrayMode() : null;
         if (_renderedMode == mode) return;
         var previous = _performanceIcon;
         _performanceIcon = mode.HasValue ? DrawPerformanceIcon(mode.Value) : null;
