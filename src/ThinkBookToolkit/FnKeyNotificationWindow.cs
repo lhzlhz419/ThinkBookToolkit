@@ -1,7 +1,9 @@
 using System;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 
@@ -11,6 +13,7 @@ internal sealed class FnKeyNotificationWindow : UiAccessOverlayWindow
 {
     private readonly DispatcherTimer _timer;
     private readonly TextBlock _message;
+    private bool _positionQueued;
 
     internal FnKeyNotificationWindow(bool isDark)
     {
@@ -53,7 +56,9 @@ internal sealed class FnKeyNotificationWindow : UiAccessOverlayWindow
         };
 
         SetOverlayClickThrough(true);
-        Loaded += (_, _) => PositionWindow();
+        // Moving to the primary display can itself change the HWND's DPI and size.
+        DpiChanged += (_, _) => QueuePosition();
+        SizeChanged += (_, _) => QueuePosition();
         _timer = new DispatcherTimer
         {
             Interval = TimeSpan.FromSeconds(1.8)
@@ -76,17 +81,59 @@ internal sealed class FnKeyNotificationWindow : UiAccessOverlayWindow
             Show();
         UpdateLayout();
         PositionWindow();
-        EscalateZOrder();
         _timer.Stop();
         _timer.Start();
     }
 
+    private void QueuePosition()
+    {
+        if (_positionQueued || !IsVisible) return;
+        _positionQueued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            _positionQueued = false;
+            if (IsVisible) PositionWindow();
+        }));
+    }
+
     private void PositionWindow()
     {
-        var work = SystemParameters.WorkArea;
-        Left = work.Left + (work.Width - ActualWidth) / 2;
-        Top = work.Bottom - ActualHeight - 54;
+        var handle = new WindowInteropHelper(this).Handle;
+        if (handle == IntPtr.Zero) return;
+
+        // WPF's SystemParameters.WorkArea can retain the system DPI at startup.
+        // Keep both rectangles in physical pixels. Only the 54 DIP gap scales.
+        const uint spiGetWorkArea = 0x0030;
+        if (!SystemParametersInfoW(spiGetWorkArea, 0, out var work, 0) ||
+            !GetWindowRect(handle, out var window) || !work.IsValid || !window.IsValid)
+        {
+            EscalateZOrder();
+            return;
+        }
+        EscalateZOrder(MoveTarget(work.Pixels, window.Pixels, VisualTreeHelper.GetDpi(this).DpiScaleY));
     }
+
+    internal static (int X, int Y)? MoveTarget(Rect work, Rect window, double scaleY)
+    {
+        var x = (int)Math.Round(OsdPlacementPolicy.Position(window.Left, window.Width,
+            work.Left, work.Right, OsdSnapAnchor.Center));
+        var y = (int)Math.Max(work.Top, work.Bottom - window.Height - Math.Round(54 * scaleY));
+        return window.Left == x && window.Top == y ? null : (x, y);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left, Top, Right, Bottom;
+        public readonly bool IsValid => Right > Left && Bottom > Top;
+        public readonly Rect Pixels => new(Left, Top, Right - Left, Bottom - Top);
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool SystemParametersInfoW(uint action, uint param, out NativeRect rect, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr window, out NativeRect rect);
 
     private static SolidColorBrush Brush(string value)
     {

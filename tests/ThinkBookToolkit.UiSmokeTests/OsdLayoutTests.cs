@@ -19,6 +19,7 @@ internal static class OsdLayoutTests
 {
     internal static void Run(ToolkitRuntimeService runtime, ToolkitOsdWindow osd)
     {
+        CheckFnNotificationPlacement();
         var remembered = new OsdMonitorPlacement("DISPLAY2", "stable-external", 24, 16);
         var primary = new OsdMonitor("DISPLAY1", "primary", new Rect(0, 0, 1920, 1080));
         var returned = new OsdMonitor("DISPLAY3", "stable-external", new Rect(-2560, 0, 2560, 1440));
@@ -158,6 +159,24 @@ internal static class OsdLayoutTests
         for (var i = 0; i < VisualTreeHelper.GetChildrenCount(source); i++)
             if (FindVisual<T>(VisualTreeHelper.GetChild(source, i)) is { } child) return child;
         return null;
+    }
+
+    private static void CheckFnNotificationPlacement()
+    {
+        // 150% system DPI at startup, 200% primary monitor after docking.
+        var work = new Rect(0, 0, 3840, 2064);
+        var offscreen = new Rect(2272, 2545, 576, 100);
+        Check(FnKeyNotificationWindow.MoveTarget(work, offscreen, 2) == (1632, 1856),
+            "The Fn notification was not centered inside the 200% primary work area.");
+        var placed = new Rect(1632, 1856, 576, 100);
+        Check(FnKeyNotificationWindow.MoveTarget(work, placed, 2) is null,
+            "An unchanged Fn notification should not move.");
+        Check(FnKeyNotificationWindow.MoveTarget(new Rect(80, 0, 2480, 1600),
+                new Rect(3840, 0, 432, 75), 1.5) == (1104, 1444),
+            "The notification ignored the left taskbar or scaled its pixel size twice.");
+        Check(FnKeyNotificationWindow.MoveTarget(new Rect(0, 40, 640, 160),
+                new Rect(-512, -200, 640, 150), 1.25) == (0, 40),
+            "A tall Fn notification must stay inside the available work area.");
     }
 
     private static void CheckNativeResize(ToolkitRuntimeService runtime, ToolkitOsdWindow osd,

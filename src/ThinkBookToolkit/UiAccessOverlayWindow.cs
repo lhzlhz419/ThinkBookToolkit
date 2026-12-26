@@ -61,7 +61,7 @@ internal abstract class UiAccessOverlayWindow : Window
         ApplyOverlayStyles();
     }
 
-    protected void EscalateZOrder()
+    protected void EscalateZOrder((int X, int Y)? pixelPosition = null)
     {
         var handle = new WindowInteropHelper(this).Handle;
         if (handle == IntPtr.Zero)
@@ -69,11 +69,11 @@ internal abstract class UiAccessOverlayWindow : Window
         _ = SetWindowPos(
             handle,
             HwndTopmost,
+            pixelPosition?.X ?? 0,
+            pixelPosition?.Y ?? 0,
             0,
             0,
-            0,
-            0,
-            SwpNoMove | SwpNoSize | SwpNoActivate);
+            SwpNoSize | SwpNoActivate | (pixelPosition.HasValue ? 0 : SwpNoMove));
     }
 
     private void OnSourceInitialized(object? sender, EventArgs args)
